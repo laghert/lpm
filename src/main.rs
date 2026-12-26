@@ -1,6 +1,7 @@
 //! lpm: jeden menedżer pakietów dla systemu, Flatpaka, distroboxa i programów z Windows.
 //! Pamięta, co zainstalował. `--demo`: przykładowe dane, wszystko na niby.
 
+mod api;
 mod app;
 mod backend;
 mod cli;

@@ -1,5 +1,6 @@
 //! Komendy bez interfejsu: install, remove, run, list, update, refresh.
 
+use crate::api;
 use crate::backend::{self, Env, Step};
 use crate::demo::{Source, Variant};
 use crate::history::{self, Entry};
@@ -25,7 +26,10 @@ pub const HELP: &str = "lpm – laghert package manager
 
 #[derive(Debug, PartialEq)]
 pub enum Cmd {
-    Tui { query: String, demo: bool },
+    Tui {
+        query: String,
+        demo: bool,
+    },
     Install(Vec<String>),
     Remove(Vec<String>),
     Run(String, Vec<String>),
@@ -34,6 +38,14 @@ pub enum Cmd {
     Refresh,
     Version,
     Help,
+    /// `search NAZWA --json`
+    SearchJson(String),
+    ListJson,
+    /// `plan install|remove ID --from ŹRÓDŁO`
+    Plan {
+        remove: bool,
+        id: String,
+    },
 }
 
 #[derive(Debug, PartialEq)]
@@ -41,10 +53,16 @@ pub struct Args {
     pub cmd: Cmd,
     pub no_confirm: bool,
     pub from: Option<Source>,
+    /// Bez terminala: `pkexec` zamiast `sudo` i żadnych pytań.
+    pub gui: bool,
+    /// Pod jaką nazwą zapamiętać.
+    pub alias: Option<String>,
+    pub no_flatpak: bool,
 }
 
 pub fn parse(args: &[String]) -> Result<Args, String> {
     let (mut no_confirm, mut demo, mut from) = (false, false, None);
+    let (mut json, mut gui, mut alias, mut no_flatpak) = (false, false, None, false);
     let mut command: Option<&str> = None;
     let mut words = Vec::new();
     let mut rest = args.iter();
@@ -66,6 +84,23 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
                 demo = true;
                 continue;
             }
+            "--json" => {
+                json = true;
+                continue;
+            }
+            "--gui" => {
+                gui = true;
+                no_confirm = true;
+                continue;
+            }
+            "--no-flatpak" => {
+                no_flatpak = true;
+                continue;
+            }
+            "--as" => {
+                alias = Some(rest.next().ok_or("po --as podaj nazwę")?.clone());
+                continue;
+            }
             "--from" => {
                 let label = rest.next().ok_or("po --from podaj źródło")?;
                 from = Some(
@@ -82,7 +117,8 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             "-ref" => "refresh",
             // literówka w przełączniku nie może po cichu zmienić znaczenia polecenia
             a if a.starts_with('-') => return Err(format!("nieznana opcja: {a}")),
-            a @ ("install" | "remove" | "run" | "list" | "update" | "refresh" | "search")
+            a @ ("install" | "remove" | "run" | "list" | "update" | "refresh" | "search"
+            | "plan")
                 if command.is_none() && words.is_empty() =>
             {
                 a
@@ -105,6 +141,15 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
         }
     };
     let cmd = match command {
+        Some("search") if json => Cmd::SearchJson(words.join(" ")),
+        Some("list") if json => no_extra(Cmd::ListJson)?,
+        Some("plan") => match words.as_slice() {
+            [what, id] if what == "install" || what == "remove" => Cmd::Plan {
+                remove: what == "remove",
+                id: id.clone(),
+            },
+            _ => return Err("użycie: lpm plan install|remove ID --from ŹRÓDŁO".into()),
+        },
         Some("help") => Cmd::Help,
         Some("version") => Cmd::Version,
         Some("list") => no_extra(Cmd::List)?,
@@ -127,6 +172,9 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
         cmd,
         no_confirm,
         from,
+        gui,
+        alias,
+        no_flatpak,
     })
 }
 
@@ -330,12 +378,37 @@ fn choose<T>(mut options: Vec<T>, labels: &[String], first: bool) -> Result<T, S
     Ok(options.swap_remove(pick))
 }
 
-fn install_one(
-    env: &Env,
-    name: &str,
+/// Jak wykonać polecenie.
+struct How {
     from: Option<Source>,
     no_confirm: bool,
-) -> Result<(), String> {
+    gui: bool,
+    alias: Option<String>,
+}
+
+impl How {
+    /// Z okna nie ma gdzie wpisać hasła w terminalu, więc pyta okienko systemowe.
+    fn adapt(&self, mut steps: Vec<Step>, source: Source) -> Result<Vec<Step>, String> {
+        if !self.gui {
+            return Ok(steps);
+        }
+        if source == Source::Aur {
+            return Err("AUR instaluj w terminalu, żeby przejrzeć PKGBUILD".into());
+        }
+        // `sudo` w kontenerze nie pyta o hasło, więc zmieniamy tylko pierwsze słowo
+        for step in &mut steps {
+            if let Some(first) = step.first_mut()
+                && first == "sudo"
+            {
+                *first = "pkexec".into();
+            }
+        }
+        Ok(steps)
+    }
+}
+
+fn install_one(env: &Env, name: &str, how: &How) -> Result<(), String> {
+    let (from, no_confirm) = (how.from, how.no_confirm);
     step(&format!("Szukam: {name}"));
     let found = candidates(env, name, from);
     if found.is_empty() {
@@ -356,7 +429,10 @@ fn install_one(
         note(&labels[0]);
     }
     let variant = choose(found, &labels, no_confirm)?;
-    let steps = prepared(backend::install(env, &variant)?, no_confirm);
+    let steps = how.adapt(
+        prepared(backend::install(env, &variant)?, no_confirm),
+        variant.source,
+    )?;
     if variant.source == Source::Ostree && system::updates_would_stop() {
         note(
             "Uwaga: po tym automatyczne aktualizacje CrystalOS (bootc upgrade) przestaną działać.",
@@ -365,7 +441,11 @@ fn install_one(
     confirm(&steps, no_confirm)?;
     backend::execute(&steps)?;
     step(&format!("Zainstalowano: {name}"));
-    if let Err(e) = history::add(name, variant.source, &variant.id) {
+    if let Err(e) = history::add(
+        how.alias.as_deref().unwrap_or(name),
+        variant.source,
+        &variant.id,
+    ) {
         note(&format!("nie zapisałem w pamięci: {e}"));
     }
     Ok(())
@@ -437,7 +517,8 @@ fn one_installed(
     choose(found, &labels, first)
 }
 
-fn remove_one(env: &Env, name: &str, from: Option<Source>, no_confirm: bool) -> Result<(), String> {
+fn remove_one(env: &Env, name: &str, how: &How) -> Result<(), String> {
+    let (from, no_confirm) = (how.from, how.no_confirm);
     // przy usuwaniu bez pytania nie zgadujemy, który z kilku
     if no_confirm && installed(env, name, from).len() > 1 {
         return Err(format!(
@@ -445,7 +526,10 @@ fn remove_one(env: &Env, name: &str, from: Option<Source>, no_confirm: bool) -> 
         ));
     }
     let entry = one_installed(env, name, from, false)?;
-    let steps = prepared(backend::remove(env, entry.source, &entry.id)?, no_confirm);
+    let steps = how.adapt(
+        prepared(backend::remove(env, entry.source, &entry.id)?, no_confirm),
+        entry.source,
+    )?;
     step(&format!("Usuwam: {name} ({})", entry.source.label()));
     confirm(&steps, no_confirm)?;
     backend::execute(&steps)?;
@@ -577,19 +661,37 @@ pub fn run(args: Args) -> Result<(), String> {
         cmd,
         no_confirm,
         from,
+        gui,
+        alias,
+        no_flatpak,
     } = args;
+    let how = How {
+        from,
+        no_confirm,
+        gui,
+        alias,
+    };
     match cmd {
+        Cmd::SearchJson(query) => {
+            println!("{}", api::search(query.trim(), no_flatpak));
+            Ok(())
+        }
+        Cmd::ListJson => {
+            println!("{}", api::list());
+            Ok(())
+        }
+        Cmd::Plan { remove, id } => {
+            let source = from.ok_or("podaj --from")?;
+            println!("{}", api::plan(remove, source, &id)?);
+            Ok(())
+        }
         Cmd::Install(names) => {
             let env = Env::detect();
-            names
-                .iter()
-                .try_for_each(|n| install_one(&env, n, from, no_confirm))
+            names.iter().try_for_each(|n| install_one(&env, n, &how))
         }
         Cmd::Remove(names) => {
             let env = Env::detect();
-            names
-                .iter()
-                .try_for_each(|n| remove_one(&env, n, from, no_confirm))
+            names.iter().try_for_each(|n| remove_one(&env, n, &how))
         }
         Cmd::Run(name, extra) => run_one(&Env::detect(), &name, &extra, from),
         Cmd::List => list(&Env::detect()),
