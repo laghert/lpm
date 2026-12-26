@@ -89,15 +89,17 @@ pub fn uninstall_args(installed: &[(String, bool)], id: &str) -> Result<Vec<Stri
 /// Działający program i to, co dotąd wypisał.
 pub struct Running {
     child: Child,
-    rx: Receiver<String>,
+    /// Wiersz i to, czy przyszedł ze strumienia błędów.
+    rx: Receiver<(bool, String)>,
+    last_error: Option<String>,
     pub lines: Vec<String>,
     pub started: Instant,
 }
 
-fn forward(source: impl Read + Send + 'static, tx: Sender<String>) {
+fn forward(source: impl Read + Send + 'static, error: bool, tx: Sender<(bool, String)>) {
     std::thread::spawn(move || {
         for line in BufReader::new(source).lines().map_while(Result::ok) {
-            if tx.send(line).is_err() {
+            if tx.send((error, line)).is_err() {
                 break;
             }
         }
@@ -116,23 +118,27 @@ impl Running {
             .map_err(|e| format!("{program}: {e}"))?;
         let (tx, rx) = channel();
         if let Some(out) = child.stdout.take() {
-            forward(out, tx.clone());
+            forward(out, false, tx.clone());
         }
         if let Some(err) = child.stderr.take() {
-            forward(err, tx);
+            forward(err, true, tx);
         }
         Ok(Running {
             child,
             rx,
+            last_error: None,
             lines: Vec::new(),
             started: Instant::now(),
         })
     }
 
-    fn collect(&mut self, line: String) {
+    fn collect(&mut self, (error, line): (bool, String)) {
         // znaki sterujące rozsypałyby ekran
         let clean: String = line.chars().filter(|c| !c.is_control()).collect();
         if !clean.trim().is_empty() {
+            if error {
+                self.last_error = Some(clean.clone());
+            }
             self.lines.push(clean);
             if self.lines.len() > KEEP {
                 self.lines.remove(0);
@@ -158,9 +164,9 @@ impl Running {
             Ok(())
         } else {
             Err(self
-                .lines
-                .last()
-                .cloned()
+                .last_error
+                .clone()
+                .or_else(|| self.lines.last().cloned())
                 .unwrap_or_else(|| status.to_string()))
         })
     }

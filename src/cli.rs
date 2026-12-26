@@ -3,9 +3,10 @@
 use crate::api;
 use crate::backend::{self, Env, Step};
 use crate::demo::{Source, Variant};
-use crate::history::{self, Entry};
+use crate::history;
+use crate::scan::{self, Installed};
 use crate::search::{self, Backend, Hit};
-use crate::{index, install, system, ubuntu};
+use crate::{index, system, ubuntu};
 use std::io::{BufRead, IsTerminal, Write};
 
 pub const HELP: &str = "lpm – laghert package manager
@@ -15,7 +16,8 @@ pub const HELP: &str = "lpm – laghert package manager
   lpm install NAZWA…   -i    zainstaluj
   lpm remove NAZWA…    -r    usuń
   lpm run NAZWA [ARG…]       uruchom zainstalowany program
-  lpm list             -l    co zainstalowałem przez lpm
+  lpm list [NAZWA]     -l    wszystko, co masz zainstalowane (◆ przez lpm)
+  lpm list --all             także zależności
   lpm update           -u    zaktualizuj wszystko
   lpm refresh          -ref  odśwież listy pakietów
   lpm --ver                  wersja
@@ -33,7 +35,8 @@ pub enum Cmd {
     Install(Vec<String>),
     Remove(Vec<String>),
     Run(String, Vec<String>),
-    List,
+    /// Filtr i to, czy pokazać też zależności.
+    List(String, bool),
     Update,
     Refresh,
     Version,
@@ -63,6 +66,7 @@ pub struct Args {
 pub fn parse(args: &[String]) -> Result<Args, String> {
     let (mut no_confirm, mut demo, mut from) = (false, false, None);
     let (mut json, mut gui, mut alias, mut no_flatpak) = (false, false, None, false);
+    let mut all = false;
     let mut command: Option<&str> = None;
     let mut words = Vec::new();
     let mut rest = args.iter();
@@ -82,6 +86,10 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             }
             "--demo" => {
                 demo = true;
+                continue;
+            }
+            "--all" => {
+                all = true;
                 continue;
             }
             "--json" => {
@@ -152,7 +160,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
         },
         Some("help") => Cmd::Help,
         Some("version") => Cmd::Version,
-        Some("list") => no_extra(Cmd::List)?,
+        Some("list") => Cmd::List(words.join(" "), all),
         Some("update") => no_extra(Cmd::Update)?,
         Some("refresh") => no_extra(Cmd::Refresh)?,
         Some("run") => match words.split_first() {
@@ -409,6 +417,17 @@ impl How {
 
 fn install_one(env: &Env, name: &str, how: &How) -> Result<(), String> {
     let (from, no_confirm) = (how.from, how.no_confirm);
+    let have = installed(env, name, from);
+    if let Some(i) = have.first() {
+        step(&format!(
+            "{} jest już zainstalowany ({}: {})",
+            i.name,
+            i.source.label(),
+            i.id
+        ));
+        note(&format!("uruchom: lpm run {name}"));
+        return Ok(());
+    }
     step(&format!("Szukam: {name}"));
     let found = candidates(env, name, from);
     if found.is_empty() {
@@ -451,53 +470,14 @@ fn install_one(env: &Env, name: &str, how: &How) -> Result<(), String> {
     Ok(())
 }
 
-/// Zainstalowany program o tej nazwie: najpierw z pamięci, potem z samego systemu.
-fn installed(env: &Env, name: &str, from: Option<Source>) -> Vec<Entry> {
-    let wanted = |s: Source| from.is_none_or(|f| f == s);
-    let remembered = history::load();
-    let mut found: Vec<Entry> = history::matching(&remembered, name)
+/// Zainstalowane programy o tej nazwie, obojętne kto je zainstalował.
+fn installed(env: &Env, name: &str, from: Option<Source>) -> Vec<Installed> {
+    let all = scan::scan(env);
+    scan::matching(&all, name)
         .into_iter()
-        .filter(|e| wanted(e.source))
-        .filter(|e| {
-            let gone = backend::still_installed(env, e.source, &e.id) == Some(false);
-            // ktoś usunął go poza lpm
-            if gone {
-                let _ = history::forget(e.source, &e.id);
-            }
-            !gone
-        })
+        .filter(|i| from.is_none_or(|f| scan::family(f) == scan::family(i.source)))
         .cloned()
-        .collect();
-    if !found.is_empty() {
-        return found;
-    }
-    let entry = |source, id: &str| Entry {
-        name: name.to_string(),
-        source,
-        id: id.to_string(),
-    };
-    if wanted(Source::Flatpak) {
-        for (id, _) in install::installed() {
-            if !history::matching(&[entry(Source::Flatpak, &id)], name).is_empty()
-                && (id == name
-                    || id
-                        .rsplit('.')
-                        .next()
-                        .is_some_and(|l| l.eq_ignore_ascii_case(name)))
-            {
-                found.push(entry(Source::Flatpak, &id));
-            }
-        }
-    }
-    for source in [Source::Ostree, Source::Arch, Source::Snap] {
-        if wanted(source)
-            && backend::safe(name)
-            && backend::still_installed(env, source, name) == Some(true)
-        {
-            found.push(entry(source, name));
-        }
-    }
-    found
+        .collect()
 }
 
 fn one_installed(
@@ -505,7 +485,7 @@ fn one_installed(
     name: &str,
     from: Option<Source>,
     first: bool,
-) -> Result<Entry, String> {
+) -> Result<Installed, String> {
     let found = installed(env, name, from);
     if found.is_empty() {
         return Err(format!("„{name}” nie jest zainstalowany"));
@@ -542,13 +522,31 @@ fn remove_one(env: &Env, name: &str, how: &How) -> Result<(), String> {
 }
 
 fn run_one(env: &Env, name: &str, extra: &[String], from: Option<Source>) -> Result<(), String> {
-    // uruchomienie nie wymaga pytania: bierzemy ostatnio zainstalowany
-    let entry = installed(env, name, from)
-        .into_iter()
-        .next()
-        .ok_or_else(|| format!("„{name}” nie jest zainstalowany; spróbuj lpm install {name}"))?;
-    let command = backend::run(env, entry.source, &entry.id, extra)?;
+    let all = scan::scan(env);
+    let wanted = |i: &&Installed| from.is_none_or(|f| scan::family(f) == scan::family(i.source));
+    // uruchomienie nie wymaga pytania: bierzemy pierwsze pasujące
+    let entry = match scan::matching(&all, name).into_iter().find(wanted) {
+        Some(entry) => entry,
+        None => {
+            let close: Vec<&Installed> =
+                scan::loose(&all, name).into_iter().filter(wanted).collect();
+            match close.as_slice() {
+                [] => {
+                    return Err(format!(
+                        "„{name}” nie jest zainstalowany; spróbuj lpm install {name}"
+                    ));
+                }
+                [only] => *only,
+                many => {
+                    let ids: Vec<&str> = many.iter().take(8).map(|i| i.id.as_str()).collect();
+                    return Err(format!("pasuje kilka: {}", ids.join(", ")));
+                }
+            }
+        }
+    };
+    let (command, _) = backend::run(env, entry.source, &entry.id, extra)?;
     let (program, args) = command.split_first().ok_or("puste polecenie")?;
+    note(&format!("{} ({})", entry.name, entry.source.label()));
     let status = std::process::Command::new(program)
         .args(args)
         .status()
@@ -556,21 +554,45 @@ fn run_one(env: &Env, name: &str, extra: &[String], from: Option<Source>) -> Res
     std::process::exit(status.code().unwrap_or(1));
 }
 
-fn list(env: &Env) -> Result<(), String> {
-    let entries = history::load();
-    if entries.is_empty() {
-        note("lpm jeszcze niczego nie zainstalował.");
+fn list(env: &Env, filter: &str, all: bool) -> Result<(), String> {
+    let filter = filter.to_lowercase();
+    let shown: Vec<Installed> = scan::scan(env)
+        .into_iter()
+        .filter(|i| all || i.explicit)
+        .filter(|i| {
+            i.id.to_lowercase().contains(&filter) || i.name.to_lowercase().contains(&filter)
+        })
+        .collect();
+    if shown.is_empty() {
+        note("Nic takiego nie jest zainstalowane.");
         return Ok(());
     }
-    step("Zainstalowane przez lpm");
-    for e in entries {
-        let mark = match backend::still_installed(env, e.source, &e.id) {
-            Some(true) => paint("38;2;120;220;150", "✓"),
-            Some(false) => paint("38;2;245;196;81", "✗"),
-            None => "·".into(),
+    let mut out = std::io::stdout().lock();
+    let mut source = None;
+    for i in &shown {
+        let line = if source == Some(i.source) {
+            String::new()
+        } else {
+            source = Some(i.source);
+            let count = shown.iter().filter(|x| x.source == i.source).count();
+            format!(
+                "{} {}\n",
+                paint("1;38;2;255;143;208", i.source.label()),
+                paint("38;2;128;120;156", &format!("({count})"))
+            )
         };
-        println!("  {mark} {:<24} {:<8} {}", e.name, e.source.label(), e.id);
+        let mark = if i.ours {
+            paint("38;2;255;143;208", "◆")
+        } else {
+            paint("38;2;120;220;150", "✓")
+        };
+        let id = if i.id == i.name { "" } else { &i.id };
+        // zamknięty potok (np. `lpm list | head`) kończy wypisywanie bez błędu
+        if writeln!(out, "{line}  {mark} {:<34} {:<18} {id}", i.name, i.version).is_err() {
+            return Ok(());
+        }
     }
+    let _ = writeln!(out, "\nrazem: {}", shown.len());
     Ok(())
 }
 
@@ -694,7 +716,7 @@ pub fn run(args: Args) -> Result<(), String> {
             names.iter().try_for_each(|n| remove_one(&env, n, &how))
         }
         Cmd::Run(name, extra) => run_one(&Env::detect(), &name, &extra, from),
-        Cmd::List => list(&Env::detect()),
+        Cmd::List(filter, all) => list(&Env::detect(), &filter, all),
         Cmd::Update => update(&Env::detect(), no_confirm),
         Cmd::Refresh => refresh(&Env::detect()),
         Cmd::Version => {
@@ -734,7 +756,11 @@ mod tests {
         assert_eq!(p("-u").unwrap().cmd, Cmd::Update);
         assert_eq!(p("-ref").unwrap().cmd, Cmd::Refresh);
         assert_eq!(p("--ver").unwrap().cmd, Cmd::Version);
-        assert_eq!(p("list").unwrap().cmd, Cmd::List);
+        assert_eq!(p("list").unwrap().cmd, Cmd::List(String::new(), false));
+        assert_eq!(
+            p("list vlc --all").unwrap().cmd,
+            Cmd::List("vlc".into(), true)
+        );
         assert!(p("install --nc vlc").unwrap().no_confirm);
         assert_eq!(p("-i htop --from pacman").unwrap().from, Some(Source::Arch));
     }

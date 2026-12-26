@@ -28,7 +28,7 @@ fn checked(name: &str) -> Result<(), String> {
         .ok_or_else(|| "podejrzana nazwa pakietu".to_string())
 }
 
-fn output(program: &str, args: &[&str]) -> Option<String> {
+pub fn output(program: &str, args: &[&str]) -> Option<String> {
     let out = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -202,8 +202,8 @@ pub fn remove(env: &Env, source: Source, id: &str) -> Result<Vec<Step>, String> 
     }])
 }
 
-/// Pliki pakietu w `/usr/bin`, żeby wiedzieć, co uruchomić.
-fn binaries(env: &Env, source: Source, id: &str) -> Vec<String> {
+/// Lista plików zainstalowanego pakietu.
+fn files(env: &Env, source: Source, id: &str) -> String {
     let listing = match source {
         Source::Ostree => output("rpm", &["-ql", id]),
         Source::Arch | Source::Aur if env.arch => output("pacman", &["-Qlq", id]),
@@ -221,8 +221,12 @@ fn binaries(env: &Env, source: Source, id: &str) -> Vec<String> {
         ),
         _ => None,
     };
+    listing.unwrap_or_default()
+}
+
+/// Pliki pakietu w `/usr/bin`, żeby wiedzieć, co uruchomić.
+fn binaries(listing: &str) -> Vec<String> {
     listing
-        .unwrap_or_default()
         .lines()
         .filter_map(|l| {
             l.strip_prefix("/usr/bin/")
@@ -231,6 +235,51 @@ fn binaries(env: &Env, source: Source, id: &str) -> Vec<String> {
         .filter(|name| safe(name))
         .map(str::to_string)
         .collect()
+}
+
+/// Wiersz `Exec=` z pliku `.desktop` bez znaczników typu `%U`.
+fn exec_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let (mut word, mut quoted) = (String::new(), false);
+    for c in line.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            ' ' if !quoted => words.push(std::mem::take(&mut word)),
+            c => word.push(c),
+        }
+    }
+    words.push(word);
+    words.retain(|w| !w.is_empty() && !(w.len() == 2 && w.starts_with('%')));
+    words
+}
+
+/// Polecenie i to, czy potrzebuje terminala; `None`, gdy to nie jest widoczny program.
+fn desktop_entry(text: &str) -> Option<(Vec<String>, bool)> {
+    let main: Vec<&str> = text
+        .lines()
+        .skip_while(|l| l.trim() != "[Desktop Entry]")
+        .skip(1)
+        .take_while(|l| !l.starts_with('['))
+        .collect();
+    let value = |key: &str| main.iter().find_map(|l| l.strip_prefix(key));
+    if value("NoDisplay=") == Some("true") {
+        return None;
+    }
+    let words = exec_words(value("Exec=")?);
+    (!words.is_empty()).then(|| (words, value("Terminal=") == Some("true")))
+}
+
+/// Wpis z menu należący do pakietu; najpierw ten, który ma w nazwie jego nazwę.
+fn menu_entry(listing: &str, id: &str) -> Option<(Vec<String>, bool)> {
+    let mut paths: Vec<&str> = listing
+        .lines()
+        .filter(|l| l.starts_with("/usr/share/applications/") && l.ends_with(".desktop"))
+        .collect();
+    let short = id.trim_end_matches("-bin").trim_end_matches("-git");
+    paths.sort_by_key(|p| (!p.to_lowercase().contains(short), p.len()));
+    paths
+        .iter()
+        .find_map(|p| desktop_entry(&std::fs::read_to_string(p).ok()?))
 }
 
 /// Który z plików to „ten program”.
@@ -248,24 +297,37 @@ pub fn pick_binary(id: &str, found: &[String]) -> Result<String, String> {
     }
 }
 
-/// Polecenie uruchamiające zainstalowany program.
-pub fn run(env: &Env, source: Source, id: &str, extra: &[String]) -> Result<Step, String> {
+/// Polecenie uruchamiające zainstalowany program i to, czy potrzebuje terminala.
+pub fn run(env: &Env, source: Source, id: &str, extra: &[String]) -> Result<(Step, bool), String> {
     checked(id)?;
-    let mut command = match source {
-        Source::Flatpak => step(&["flatpak", "run", id]),
-        Source::Snap => step(&["snap", "run", id]),
+    let (mut command, terminal) = match source {
+        Source::Flatpak => (step(&["flatpak", "run", id]), false),
+        Source::Snap => (step(&["snap", "run", id]), false),
         _ => {
-            let binary = pick_binary(id, &binaries(env, source, id))?;
-            match source {
-                Source::Deb => in_container("lpm-ubuntu", &[&binary]),
-                Source::Rpm => in_container("lpm-fedora", &[&binary]),
-                Source::Arch if !env.arch => in_container("lpm-arch", &[&binary]),
-                _ => vec![binary],
+            let listing = files(env, source, id);
+            // to, co uruchamia menu, jest pewniejsze niż zgadywanie po plikach
+            let found = match menu_entry(&listing, id) {
+                Some(entry) => entry,
+                None => (vec![pick_binary(id, &binaries(&listing))?], true),
+            };
+            let (words, terminal) = found;
+            let container = match source {
+                Source::Deb => Some("lpm-ubuntu"),
+                Source::Rpm => Some("lpm-fedora"),
+                Source::Arch if !env.arch => Some("lpm-arch"),
+                _ => None,
+            };
+            match container {
+                Some(name) => {
+                    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+                    (in_container(name, &words), true)
+                }
+                None => (words, terminal),
             }
         }
     };
     command.extend_from_slice(extra);
-    Ok(command)
+    Ok((command, terminal))
 }
 
 /// Czy pakiet nadal jest zainstalowany (ktoś mógł go usunąć poza lpm). `None`: nie da się sprawdzić.
@@ -340,6 +402,19 @@ mod tests {
         }
         assert!(install(&env, &Variant::new(Source::Arch, "--noconfirm", "1", 0)).is_err());
         assert!(run(&env, Source::Flatpak, "a b", &[]).is_err());
+    }
+
+    #[test]
+    fn reads_menu_entries() {
+        let text = "[Desktop Entry]\nName=X\nExec=\"/opt/My App/x\" --new %U\n[Desktop Action a]\nExec=other\n";
+        assert_eq!(
+            desktop_entry(text).unwrap(),
+            (
+                vec!["/opt/My App/x".to_string(), "--new".to_string()],
+                false
+            )
+        );
+        assert!(desktop_entry("[Desktop Entry]\nNoDisplay=true\nExec=x\n").is_none());
     }
 
     #[test]

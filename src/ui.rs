@@ -151,7 +151,10 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     let mut spans = vec![Span::raw("  ◆ ").fg(wave(app.tick as f32 / 60.0))];
     spans.extend(shimmer("lpm", app.tick));
     spans.push(Span::raw("  laghert package manager   ").fg(DIM));
-    let remembered = app.live.as_ref().map_or(0, |l| l.history.len());
+    let remembered = app
+        .live
+        .as_ref()
+        .map_or(0, |l| l.have.iter().filter(|i| i.explicit).count());
     let mut tabs = vec![(View::Search, "Szukaj".to_string())];
     tabs.push((
         View::Installed,

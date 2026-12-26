@@ -3,7 +3,7 @@
 use crate::backend::{self, Env};
 use crate::demo::{Source, Variant};
 use crate::search::{self, BACKENDS, Backend};
-use crate::{history, system};
+use crate::{history, scan, system};
 use serde_json::{Value, json};
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
@@ -62,7 +62,7 @@ pub fn search(query: &str, skip_flatpak: bool) -> Value {
             .then(b.popularity.total_cmp(&a.popularity))
             .then(a.name.cmp(&b.name))
     });
-    let remembered = history::load();
+    let have = scan::scan(&env);
     let list: Vec<Value> = packages
         .iter()
         .take(80)
@@ -71,10 +71,9 @@ pub fn search(query: &str, skip_flatpak: bool) -> Value {
                 .variants
                 .iter()
                 .map(|v| {
-                    let installed = remembered
+                    let installed = have
                         .iter()
-                        .any(|e| e.source == v.source && e.id == v.id)
-                        && backend::still_installed(&env, v.source, &v.id) != Some(false);
+                        .any(|i| scan::family(i.source) == scan::family(v.source) && i.id == v.id);
                     let why = from_window(&env, v.source).err();
                     json!({
                         "source": v.source.label(), "id": v.id, "version": v.version,

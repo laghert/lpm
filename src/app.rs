@@ -4,6 +4,7 @@ use crate::backend::{self, Env, Step};
 use crate::demo::{Package, Source, Variant, catalog};
 use crate::history;
 use crate::install;
+use crate::scan::{self, Installed};
 use crate::search::{self, Backend, Reply};
 use crate::system;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -76,10 +77,10 @@ pub struct Live {
     due: Option<Instant>,
     pub status: [(Backend, Status); 6],
     pub errors: Vec<String>,
-    installed: Vec<(String, bool)>,
-    layered: Vec<String>,
     pub env: Env,
     pub history: Vec<history::Entry>,
+    /// Wszystko, co jest zainstalowane, także nie przez lpm.
+    pub have: Vec<Installed>,
 }
 
 impl Live {
@@ -91,26 +92,34 @@ impl Live {
         pkg.installed = pkg
             .variants
             .iter()
-            .find(|v| match v.source {
-                Source::Ostree => self.layered.contains(&v.id),
-                Source::Flatpak => self.installed.iter().any(|(id, _)| *id == v.id),
-                source => self
-                    .history
+            .find(|v| {
+                self.have
                     .iter()
-                    .any(|e| e.source == source && e.id == v.id),
+                    .any(|i| scan::family(i.source) == scan::family(v.source) && i.id == v.id)
             })
             .map(|v| v.source);
     }
 
-    /// Lista „Zainstalowane”: to, co lpm pamięta.
+    /// Po każdej zmianie stan czytamy od nowa z systemu.
+    fn rescan(&mut self) {
+        self.history = history::load();
+        self.have = scan::scan(&self.env);
+    }
+
+    /// Lista „Zainstalowane”: wszystko zainstalowane celowo, najpierw to od lpm.
     fn remembered(&self) -> Vec<Package> {
-        self.history
-            .iter()
-            .map(|e| Package {
-                name: e.name.clone(),
-                summary: "zainstalowany przez lpm".into(),
-                variants: vec![Variant::new(e.source, &e.id, "", 0)],
-                installed: Some(e.source),
+        let mut all: Vec<&Installed> = self.have.iter().filter(|i| i.explicit).collect();
+        all.sort_by_key(|i| !i.ours);
+        all.into_iter()
+            .map(|i| Package {
+                name: i.name.clone(),
+                summary: if i.ours {
+                    "zainstalowany przez lpm".into()
+                } else {
+                    "był już w systemie".into()
+                },
+                variants: vec![Variant::new(i.source, &i.id, &i.version, 0)],
+                installed: Some(i.source),
                 update: None,
                 popularity: 0.0,
             })
@@ -195,10 +204,9 @@ impl App {
             due: None,
             status: Live::status_all(Status::Idle),
             errors: Vec::new(),
-            installed: install::installed(),
-            layered: system::layered(),
+            have: scan::scan(&Env::detect()),
             env: Env::detect(),
-            history: present(&Env::detect()),
+            history: history::load(),
         });
         app.packages.clear();
         app.query = query.to_string();
@@ -352,7 +360,7 @@ impl App {
             live.status = Live::status_all(Status::Idle);
             live.errors.clear();
             self.packages = if view == View::Installed {
-                live.history = present(&live.env);
+                live.rescan();
                 live.remembered()
             } else {
                 Vec::new()
@@ -458,21 +466,21 @@ impl App {
         let Some(variant) = pkg.variants.iter().find(|v| v.source == source) else {
             return;
         };
-        let command = match backend::run(&live.env, source, &variant.id, &[]) {
-            Ok(command) => command,
+        let (command, terminal) = match backend::run(&live.env, source, &variant.id, &[]) {
+            Ok(found) => found,
             Err(e) => {
                 self.modal = Modal::Done(e);
                 return;
             }
         };
         // programy z oknem startują w tle; reszta dostaje ten terminal
-        self.modal = if matches!(source, Source::Flatpak | Source::Snap) {
+        self.modal = if terminal {
+            Modal::Launch(command)
+        } else {
             match detached(&command) {
                 Ok(()) => Modal::Done(format!("Uruchomiono: {}", pkg.name)),
                 Err(e) => Modal::Done(e),
             }
-        } else {
-            Modal::Launch(command)
         };
     }
 
@@ -634,9 +642,7 @@ impl App {
                 problem = problem.or(saved.err());
             }
             // stan czytamy od nowa z systemu, zamiast zgadywać
-            live.installed = install::installed();
-            live.layered = system::layered();
-            live.history = present(&live.env);
+            live.rescan();
             if self.view == View::Installed {
                 self.packages = live.remembered();
             } else {
@@ -698,13 +704,6 @@ impl App {
         self.modal = Modal::Done(format!("Gotowe (demo). {title}"));
         self.refresh();
     }
-}
-
-/// Pamięć bez programów, które ktoś usunął poza lpm.
-fn present(env: &Env) -> Vec<history::Entry> {
-    let mut entries = history::load();
-    entries.retain(|e| backend::still_installed(env, e.source, &e.id) != Some(false));
-    entries
 }
 
 /// Start w tle, bez dostępu do ekranu interfejsu.

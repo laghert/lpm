@@ -80,27 +80,12 @@ pub fn forget(source: Source, id: &str) -> Result<(), String> {
     write(&path, &entries)
 }
 
-/// Wpisy pasujące do nazwy wpisanej przez człowieka.
-pub fn matching<'a>(entries: &'a [Entry], name: &str) -> Vec<&'a Entry> {
-    entries
-        .iter()
-        .filter(|e| {
-            e.id == name
-                || e.name.eq_ignore_ascii_case(name)
-                || e.id
-                    .rsplit('.')
-                    .next()
-                    .is_some_and(|last| last.eq_ignore_ascii_case(name))
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn remembers_and_finds() {
+    fn remembers() {
         let path =
             std::env::temp_dir().join(format!("lpm-test-{}/installed.tsv", std::process::id()));
         let entry = |name: &str, id: &str| Entry {
@@ -116,9 +101,6 @@ mod tests {
         let back = read(&path);
         assert_eq!(back, entries);
         assert_eq!(back.len(), 2);
-        assert_eq!(matching(&back, "VLC")[0].id, "org.videolan.VLC");
-        assert_eq!(matching(&back, "Firefox").len(), 1);
-        assert!(matching(&back, "gimp").is_empty());
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }

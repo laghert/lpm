@@ -9,6 +9,7 @@ mod demo;
 mod history;
 mod index;
 mod install;
+mod scan;
 mod search;
 mod system;
 mod ubuntu;
