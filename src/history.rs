@@ -1,8 +1,8 @@
-//! Pamięć tego, co lpm zainstalował: `~/.local/state/lpm/installed.tsv`.
+//! Pamięć tego, co lpm zainstalował — cienka warstwa nad wspólnym rejestrem `registry.rs`
+//! (`~/.local/state/lpm/apps.json`).
 
 use crate::demo::Source;
-use std::fs;
-use std::path::{Path, PathBuf};
+use crate::registry::{self, Record, Registry, RegistryPaths};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
@@ -13,94 +13,69 @@ pub struct Entry {
     pub id: String,
 }
 
-fn file() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
-    Some(base.join("lpm/installed.tsv"))
-}
-
-fn read(path: &Path) -> Vec<Entry> {
-    fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| {
-            let mut c = line.split('\t');
-            Some(Entry {
-                name: c.next()?.to_string(),
-                source: Source::from_label(c.next()?)?,
-                id: c.next()?.to_string(),
-            })
-        })
-        .collect()
-}
-
-fn write(path: &Path, entries: &[Entry]) -> Result<(), String> {
-    let text: String = entries
-        .iter()
-        .map(|e| format!("{}\t{}\t{}\n", e.name, e.source.label(), e.id))
-        .collect();
-    let dir = path.parent().ok_or("zła ścieżka")?;
-    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, path).map_err(|e| e.to_string())
-}
-
-fn put(entries: &mut Vec<Entry>, entry: Entry) {
-    entries.retain(|e| !(e.source == entry.source && e.id == entry.id));
-    // najnowsze na górze
-    entries.insert(0, entry);
+impl From<Record> for Entry {
+    fn from(r: Record) -> Self {
+        Entry {
+            name: r.name,
+            source: r.source,
+            id: r.package,
+        }
+    }
 }
 
 pub fn load() -> Vec<Entry> {
-    file().map(|p| read(&p)).unwrap_or_default()
+    registry::load_default()
+        .map(|r| r.apps.into_iter().map(Entry::from).collect())
+        .unwrap_or_default()
 }
 
 pub fn add(name: &str, source: Source, id: &str) -> Result<(), String> {
-    let path = file().ok_or("brak katalogu domowego")?;
-    let mut entries = read(&path);
-    let name = name.replace(['\t', '\n'], " ");
-    put(
-        &mut entries,
-        Entry {
-            name,
-            source,
-            id: id.to_string(),
+    let paths = RegistryPaths::current().ok_or("brak katalogu domowego")?;
+    let _ = registry::migrate(&paths);
+    let mut reg = Registry::load_raw(&paths.apps_json())?;
+    let clean_name = name.replace(['\t', '\n'], " ");
+    let rec = Record {
+        id: format!("{}-{id}", registry::kind_label(source)),
+        name: clean_name,
+        source,
+        package: id.to_string(),
+        desktop_files: Vec::new(),
+        bins: Vec::new(),
+        container: match source {
+            Source::Deb => Some(
+                crate::pkgfile::resolve_container(
+                    crate::pkgfile::FileKind::Deb,
+                    crate::pkgfile::container_exists,
+                )
+                .map_or_else(|| "lpm-deb".into(), |(n, _)| n),
+            ),
+            Source::Rpm => Some(
+                crate::pkgfile::resolve_container(
+                    crate::pkgfile::FileKind::Rpm,
+                    crate::pkgfile::container_exists,
+                )
+                .map_or_else(|| "lpm-rpm".into(), |(n, _)| n),
+            ),
+            Source::Arch if !crate::backend::Env::detect().arch => Some(
+                crate::pkgfile::resolve_container(
+                    crate::pkgfile::FileKind::Arch,
+                    crate::pkgfile::container_exists,
+                )
+                .map_or_else(|| "lpm-arch".into(), |(n, _)| n),
+            ),
+            _ => None,
         },
-    );
-    write(&path, &entries)
+        legacy_id: None,
+    };
+    reg.put(rec);
+    reg.save(&paths.apps_json())
 }
 
 pub fn forget(source: Source, id: &str) -> Result<(), String> {
-    let path = file().ok_or("brak katalogu domowego")?;
-    let mut entries = read(&path);
-    entries.retain(|e| !(e.source == source && e.id == id));
-    write(&path, &entries)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn remembers() {
-        let path =
-            std::env::temp_dir().join(format!("lpm-test-{}/installed.tsv", std::process::id()));
-        let entry = |name: &str, id: &str| Entry {
-            name: name.into(),
-            source: Source::Flatpak,
-            id: id.into(),
-        };
-        let mut entries = Vec::new();
-        put(&mut entries, entry("vlc", "org.videolan.VLC"));
-        put(&mut entries, entry("firefox", "org.mozilla.firefox"));
-        put(&mut entries, entry("vlc", "org.videolan.VLC"));
-        write(&path, &entries).unwrap();
-        let back = read(&path);
-        assert_eq!(back, entries);
-        assert_eq!(back.len(), 2);
-        fs::remove_dir_all(path.parent().unwrap()).unwrap();
-    }
+    let paths = RegistryPaths::current().ok_or("brak katalogu domowego")?;
+    let _ = registry::migrate(&paths);
+    let mut reg = Registry::load_raw(&paths.apps_json())?;
+    reg.apps
+        .retain(|e| !(e.source == source && (e.package == id || e.id == id)));
+    reg.save(&paths.apps_json())
 }

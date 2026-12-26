@@ -45,6 +45,8 @@ pub struct Job {
     pub steps: Option<Vec<Step>>,
     /// Ostrzeżenie pokazywane przed potwierdzeniem.
     pub warning: Option<&'static str>,
+    /// Co jeszcze zniknie przy usuwaniu.
+    pub also: Option<String>,
 }
 
 pub enum Modal {
@@ -388,7 +390,7 @@ impl App {
                 self.modal = Modal::Done(format!(
                     "{} jest już zainstalowany ({}). Najpierw go usuń [Del].",
                     pkg.name,
-                    s.label()
+                    crate::cli::origin(s)
                 ));
                 return;
             }
@@ -407,9 +409,14 @@ impl App {
             Action::Remove => ("Usuwanie", source.remove_commands(&variant.id)),
             Action::Update => ("Aktualizacja", source.install_commands(variant)),
         };
-        let title = format!("{verb}: {} ({})", pkg.name, source.label());
+        let title = if crate::term::debug() {
+            format!("{verb}: {} ({})", pkg.name, source.label())
+        } else {
+            format!("{verb}: {}", pkg.name)
+        };
         let mut commands = commands;
         let (mut real, mut steps, mut warning) = (None, None, None);
+        let mut also = None;
         if let Some(live) = &self.live {
             let built = if action == Action::Remove {
                 backend::remove(&live.env, source, &variant.id)
@@ -432,11 +439,21 @@ impl App {
                 (Source::Ostree, _) if system::updates_would_stop() => Some(
                     "Po tej instalacji automatyczne aktualizacje CrystalOS (bootc upgrade) przestaną działać.",
                 ),
-                (Source::Aur, Action::Install) => Some(
-                    "AUR to skrypty od użytkowników: przeczytaj PKGBUILD, gdy paru o to zapyta.",
-                ),
+                (Source::Aur, Action::Install) => Some(if crate::term::debug() {
+                    "AUR to skrypty od użytkowników: przeczytaj PKGBUILD, gdy paru o to zapyta."
+                } else {
+                    "Pakiet od społeczności, niesprawdzony: instaluj tylko, gdy mu ufasz."
+                }),
                 _ => None,
             };
+            let others = if action == Action::Remove {
+                backend::also_removed(&live.env, source, &variant.id, None)
+            } else {
+                Vec::new()
+            };
+            if !others.is_empty() {
+                also = Some(format!("Razem z nim zniknie jeszcze: {}", others.join(", ")));
+            }
             if source == Source::Flatpak {
                 real = built.into_iter().next().map(|mut s| s.split_off(1));
             } else {
@@ -447,6 +464,7 @@ impl App {
             title,
             steps,
             warning,
+            also,
             real,
             commands,
             changes: vec![Change {
@@ -520,6 +538,7 @@ impl App {
                 real: None,
                 steps: None,
                 warning: None,
+                also: None,
             })
         };
     }

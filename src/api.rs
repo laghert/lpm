@@ -1,12 +1,22 @@
-//! Wyjście dla innych programów (LStore): JSON na standardowe wyjście.
+//! Wyjście dla innych programów (LStore, Amethyst, Quartz): JSON i NDJSON na standardowe wyjście.
 
 use crate::backend::{self, Env};
 use crate::demo::{Source, Variant};
+use crate::pkgfile::{self, FileKind};
+use crate::registry::{self, RegistryPaths};
 use crate::search::{self, BACKENDS, Backend};
-use crate::{history, scan, system};
+use crate::{scan, system};
 use serde_json::{Value, json};
+use std::io::Write;
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
+
+/// Wypisuje jedno zdarzenie NDJSON i natychmiast opróżnia bufor stdout.
+pub fn emit(event: Value) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{event}");
+    let _ = out.flush();
+}
 
 /// Czy da się to zainstalować z okna, bez terminala. `Err` mówi, dlaczego nie.
 fn from_window(env: &Env, source: Source) -> Result<(), &'static str> {
@@ -87,15 +97,72 @@ pub fn search(query: &str, skip_flatpak: bool) -> Value {
     json!({ "packages": list, "errors": errors })
 }
 
-/// To, co pamiętamy, bez programów usuniętych poza lpm.
+/// Wspólna lista zainstalowanych (migracja z Amethystem + `installed.tsv`), bez programów usuniętych poza lpm.
 pub fn list() -> Value {
     let env = Env::detect();
-    let entries: Vec<Value> = history::load()
+    let reg = registry::load_default().unwrap_or_default();
+    let entries: Vec<Value> = reg
+        .apps
         .into_iter()
-        .filter(|e| backend::still_installed(&env, e.source, &e.id) != Some(false))
-        .map(|e| json!({ "name": e.name, "source": e.source.label(), "id": e.id }))
+        .filter(|r| backend::still_installed(&env, r.source, &r.package) != Some(false))
+        .map(|r| {
+            let desktop = r.launcher();
+            let commands = r.commands();
+            json!({
+                "name": r.name,
+                "source": r.source.label(),
+                "id": r.package,
+                "kind": registry::kind_label(r.source),
+                "registry_id": r.id,
+                "legacy_id": r.legacy_id,
+                "desktop": desktop,
+                "desktop_files": r.desktop_files,
+                "commands": commands,
+                "container": r.container,
+            })
+        })
         .collect();
     json!({ "packages": entries })
+}
+
+/// Plan instalacji z pliku (`.deb`, `.rpm`, `.pkg.tar.zst`, `.AppImage`, `.exe`/`.msi`, `.flatpakref`).
+pub fn plan_file(path: &str) -> Result<Value, String> {
+    let kind = FileKind::from_path(path).ok_or_else(|| format!("nieobsługiwany plik: {path}"))?;
+    let paths = RegistryPaths::current().ok_or("brak katalogu domowego")?;
+    let resolved = pkgfile::resolve_container(kind, pkgfile::container_exists);
+    let container_name = resolved.as_ref().map(|(n, _)| n.clone());
+    let description = pkgfile::describe(kind, path);
+    let tasks = if std::path::Path::new(path).is_file() {
+        pkgfile::layout(&paths, kind, path, resolved)
+            .map(|p| p.tasks)
+            .unwrap_or_default()
+    } else {
+        pkgfile::setup(kind)
+    };
+    let warning = match kind {
+        FileKind::AppImage => {
+            Some("Instalacja uruchamia plik AppImage, żeby odczytać nazwę i ikonę. Instaluj tylko zaufane.")
+        }
+        FileKind::Windows => {
+            Some("Programy Windows działają przez Bottles (Wine). Pierwszy raz pobierane jest środowisko Bottles.")
+        }
+        FileKind::Deb | FileKind::Rpm | FileKind::Arch => {
+            Some("Instaluje się w kontenerze distrobox; pierwszy raz pobiera obraz systemu.")
+        }
+        FileKind::Aur => {
+            Some("AUR to skrypty budowane w kontenerze Archa. Instaluj tylko zaufane pakiety.")
+        }
+        FileKind::Flatpak => None,
+    };
+    let commands: Vec<String> = tasks.iter().map(|t| t.argv.join(" ")).collect();
+    Ok(json!({
+        "kind": kind.short_id(),
+        "label": kind.label(),
+        "description": description,
+        "container": container_name,
+        "commands": commands,
+        "warning": warning,
+    }))
 }
 
 /// Co zostałoby uruchomione: do pokazania przed potwierdzeniem.
@@ -109,9 +176,7 @@ pub fn plan(remove: bool, source: Source, id: &str) -> Result<Value, String> {
     };
     let warning = match source {
         Source::Ostree if remove => Some("Pakiet zniknie z systemu po restarcie."),
-        Source::Ostree if system::updates_would_stop() => {
-            Some("Po tej instalacji automatyczne aktualizacje CrystalOS przestaną działać.")
-        }
+        Source::Ostree => Some(system::layering_warning()),
         Source::Deb | Source::Rpm | Source::Arch if !env.arch || source != Source::Arch => {
             Some("Instaluje się w kontenerze; pierwszy raz pobiera cały obraz systemu.")
         }

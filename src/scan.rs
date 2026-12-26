@@ -3,7 +3,7 @@
 
 use crate::backend::{Env, output};
 use crate::demo::Source;
-use crate::{history, system};
+use crate::{appimage, history, system};
 use std::collections::HashSet;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -25,7 +25,9 @@ impl Installed {
         let id = self.id.to_lowercase();
         let mut all = vec![id.clone(), self.name.to_lowercase()];
         all.push(self.name.to_lowercase().replace(' ', "-"));
-        if self.source == Source::Flatpak {
+        if self.source == Source::AppImage {
+            all.push(appimage::short_name(&self.id));
+        } else if self.source == Source::Flatpak {
             all.extend(id.rsplit('.').next().map(str::to_string));
         } else {
             // telegram-desktop → telegram, discord-bin → discord
@@ -102,11 +104,19 @@ pub fn scan(env: &Env) -> Vec<Installed> {
         let run = |args: &[&str]| output("pacman", args).unwrap_or_default();
         found.extend(pacman(&run(&["-Q"]), &run(&["-Qeq"]), &run(&["-Qmq"])));
     }
+    found.extend(
+        appimage::installed()
+            .iter()
+            .map(|id| item(Source::AppImage, id, id, "", true)),
+    );
     // to, co lpm sam zainstalował; kontenerów nie skanujemy, więc te wpisy bierzemy z pamięci
     for entry in history::load().into_iter().rev() {
         let same = |i: &Installed| i.id == entry.id && family(i.source) == family(entry.source);
         match found.iter_mut().find(|i| same(i)) {
             Some(i) => {
+                if i.source == Source::AppImage {
+                    i.name = entry.name.clone();
+                }
                 i.ours = true;
                 i.explicit = true;
             }

@@ -3,15 +3,20 @@
 
 mod api;
 mod app;
+mod appimage;
 mod backend;
 mod cli;
 mod demo;
 mod history;
 mod index;
 mod install;
+mod pick;
+mod pkgfile;
+mod registry;
 mod scan;
 mod search;
 mod system;
+mod term;
 mod ubuntu;
 mod ui;
 
@@ -26,13 +31,15 @@ fn main() -> std::io::Result<()> {
         std::process::exit(1);
     };
     let parsed = cli::parse(&args).unwrap_or_else(|e| fail(e));
+    term::init(parsed.debug, parsed.json);
     let (query, demo) = if let cli::Cmd::Tui { query, demo } = &parsed.cmd {
         (query.clone(), *demo)
     } else {
-        if let Err(e) = cli::run(parsed) {
-            fail(e);
+        match cli::run(parsed) {
+            Ok(code) if code != 0 => std::process::exit(code),
+            Ok(_) => return Ok(()),
+            Err(e) => fail(e),
         }
-        return Ok(());
     };
     if !std::io::stdout().is_terminal() {
         eprintln!("lpm potrzebuje terminala.");
@@ -50,7 +57,10 @@ fn main() -> std::io::Result<()> {
             if let Some(steps) = app.terminal_job() {
                 ratatui::restore();
                 println!();
-                let result = backend::execute(&steps);
+                let result = backend::execute(&steps, "Pracuję");
+                if let Err(e) = &result {
+                    println!("{e}");
+                }
                 println!("\nNaciśnij Enter, aby wrócić do lpm.");
                 let _ = std::io::stdin().read_line(&mut String::new());
                 terminal = ratatui::init();

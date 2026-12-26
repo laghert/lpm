@@ -11,6 +11,7 @@ pub enum Source {
     Rpm,
     Arch,
     Aur,
+    AppImage,
     Windows,
 }
 
@@ -24,15 +25,18 @@ impl Source {
             Source::Rpm => "rpm",
             Source::Arch => "pacman",
             Source::Aur => "aur",
+            Source::AppImage => "appimage",
             Source::Windows => "exe",
         }
     }
 
     pub fn from_label(label: &str) -> Option<Self> {
         use Source::*;
-        [Ostree, Flatpak, Snap, Deb, Rpm, Arch, Aur, Windows]
-            .into_iter()
-            .find(|s| s.label() == label)
+        [
+            Ostree, Flatpak, Snap, Deb, Rpm, Arch, Aur, AppImage, Windows,
+        ]
+        .into_iter()
+        .find(|s| s.label() == label)
     }
 
     pub fn description(self) -> &'static str {
@@ -44,6 +48,7 @@ impl Source {
             Source::Rpm => "Kontener Fedory (distrobox)",
             Source::Arch => "Repozytoria Arch Linux (pacman)",
             Source::Aur => "Arch User Repository: skrypty od użytkowników",
+            Source::AppImage => "Plik AppImage w ~/Applications",
             Source::Windows => "Program dla Windows przez Lutris: potrzebny plik .exe",
         }
     }
@@ -64,6 +69,7 @@ impl Source {
             Source::Rpm => boxed("rpm", format!("sudo dnf install -y {id}")),
             Source::Arch => boxed("arch", format!("sudo pacman -S --noconfirm {id}")),
             Source::Aur => boxed("arch", format!("paru -S {id}")),
+            Source::AppImage => vec![format!("lpm install {id}.AppImage")],
             Source::Windows => vec![format!(
                 "lutris -i {id}.yml  # instalator: ~/Pobrane/{id}-setup.exe"
             )],
@@ -86,6 +92,7 @@ impl Source {
             Source::Arch | Source::Aur => vec![format!(
                 "distrobox enter lpm-arch -- sudo pacman -Rns --noconfirm {id}"
             )],
+            Source::AppImage => vec![format!("lpm remove {id}")],
             Source::Windows => vec![format!("lutris: usuń grę „{id}” razem z prefiksem Wine")],
         }
     }

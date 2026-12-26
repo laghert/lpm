@@ -76,13 +76,14 @@ fn source_color(source: Source) -> Color {
         Source::Rpm => Color::Rgb(150, 140, 255),
         Source::Arch => Color::Rgb(100, 200, 240),
         Source::Aur => AMBER,
+        Source::AppImage => Color::Rgb(190, 140, 255),
         Source::Windows => Color::Rgb(190, 195, 210),
     }
 }
 
 fn badge(source: Source, active: bool) -> Span<'static> {
     let color = source_color(source);
-    let span = Span::raw(format!(" {} ", source.label()));
+    let span = Span::raw(format!(" {} ", crate::cli::origin(source)));
     if active {
         span.fg(BG).bg(color).bold()
     } else {
@@ -191,6 +192,18 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
             Paragraph::new(Span::raw("TRYB DEMO  ").fg(AMBER).bold()).alignment(Alignment::Right),
             status,
         ),
+        Some(live) if !crate::term::debug() => {
+            let searching = live.status.iter().any(|(_, s)| *s == Status::Searching);
+            let mut line = vec![Span::raw("  ")];
+            if searching {
+                line.push(Span::raw(format!("{} szukam…", spinner(app.tick))).fg(PINK));
+            } else if crate::index::DOWNLOADING.load(std::sync::atomic::Ordering::Relaxed) {
+                line.push(Span::raw("pobieram listę pakietów…").fg(PINK));
+            } else if !live.errors.is_empty() {
+                line.push(Span::raw("nie wszystko udało się przeszukać").fg(AMBER));
+            }
+            frame.render_widget(Line::from(line), status);
+        }
         Some(live) => {
             let mut line = vec![Span::raw("  ")];
             for (backend, state) in live.status {
@@ -249,7 +262,7 @@ fn draw_search(frame: &mut Frame, app: &App, area: Rect) {
         spans.push(Span::raw(" wpisz nazwę programu…").fg(DIM));
     }
     let title = if app.view == View::Search {
-        "szukaj we wszystkich źródłach"
+        "szukaj"
     } else {
         "filtruj"
     };
@@ -289,11 +302,12 @@ fn draw_welcome(frame: &mut Frame, app: &App, area: Rect) {
         }
         lines.push(Line::from(""));
     }
-    lines.push(
-        Line::from("system · flatpak · snap · ubuntu · pacman · aur")
-            .fg(FG)
-            .alignment(Alignment::Center),
-    );
+    let tagline = if crate::term::debug() {
+        "system · flatpak · snap · ubuntu · pacman · aur"
+    } else {
+        "wszystkie programy w jednym miejscu"
+    };
+    lines.push(Line::from(tagline).fg(FG).alignment(Alignment::Center));
     lines.push(
         Line::from("zacznij pisać nazwę programu")
             .fg(DIM)
@@ -485,8 +499,11 @@ fn draw_details(frame: &mut Frame, app: &App, area: Rect) {
         sources.push(badge(variant.source, i == app.source));
         sources.push(" ".into());
     }
+    let debug = crate::term::debug();
     lines.push(Line::from(sources));
-    lines.push(Line::from(v.source.description()).fg(source_color(v.source)));
+    if debug {
+        lines.push(Line::from(v.source.description()).fg(source_color(v.source)));
+    }
     lines.push(Line::from(""));
     let size = match v.size_mb {
         0 => "—".to_string(),
@@ -498,11 +515,11 @@ fn draw_details(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         v.version.clone()
     };
-    for (key, value) in [
-        ("pakiet", v.id.clone()),
-        ("wersja", version),
-        ("rozmiar", size),
-    ] {
+    let mut rows = vec![("wersja", version), ("rozmiar", size)];
+    if debug {
+        rows.insert(0, ("pakiet", v.id.clone()));
+    }
+    for (key, value) in rows {
         lines.push(Line::from(vec![
             Span::raw(format!("{key:<9}")).fg(DIM),
             Span::raw(value),
@@ -523,8 +540,15 @@ fn draw_details(frame: &mut Frame, app: &App, area: Rect) {
             Span::raw(" Del ").fg(BG).bg(AMBER).bold(),
             Span::raw(" usuń").fg(DIM),
         ]));
-        lines.push(Line::from(""));
-        lines.push(Line::from(format!("$ lpm run {}", p.name)).fg(VIOLET));
+        if debug {
+            lines.push(Line::from(""));
+            lines.push(Line::from(format!("$ lpm run {}", p.name)).fg(VIOLET));
+        }
+    } else if !debug {
+        lines.push(Line::from(vec![
+            Span::raw(" Enter ").fg(BG).bg(PINK).bold(),
+            Span::raw(if installed { " aktualizuj" } else { " zainstaluj" }).fg(DIM),
+        ]));
     } else {
         lines.push(Line::from("polecenie").fg(DIM));
         let commands = if installed && p.update.is_none() {
@@ -655,11 +679,16 @@ fn comet(width: u16, tick: u64) -> Line<'static> {
 
 fn confirm_lines<'a>(app: &App, job: &Job) -> Vec<Line<'a>> {
     let mut lines = vec![Line::from(job.title.clone()).bold(), Line::from("")];
-    lines.extend(
-        job.commands
-            .iter()
-            .map(|c| Line::from(format!("$ {c}")).fg(VIOLET)),
-    );
+    if crate::term::debug() {
+        lines.extend(
+            job.commands
+                .iter()
+                .map(|c| Line::from(format!("$ {c}")).fg(VIOLET)),
+        );
+    }
+    if let Some(also) = &job.also {
+        lines.push(Line::from(format!("⚠ {also}")).fg(AMBER));
+    }
     let demo_has = |s: Source| app.live.is_none() && job.changes.iter().any(|c| c.source == s);
     let warning = job.warning.or_else(|| {
         if demo_has(Source::Aur) {
@@ -675,10 +704,8 @@ fn confirm_lines<'a>(app: &App, job: &Job) -> Vec<Line<'a>> {
         lines.push(Line::from(format!("⚠ {warning}")).fg(AMBER));
     }
     lines.push(Line::from(""));
-    let hint = if job.real.is_some() {
+    let hint = if job.real.is_some() || job.steps.is_some() {
         "Enter: wykonaj    Esc: anuluj"
-    } else if job.steps.is_some() {
-        "Enter: wykonaj w terminalu    Esc: anuluj"
     } else {
         "Enter: wykonaj (na niby)    Esc: anuluj"
     };
@@ -719,7 +746,7 @@ fn draw_modal(frame: &mut Frame, app: &App) {
             frame.render_widget(bar(progress.width, job.progress as f32 / 100.0), progress);
             let step = (job.progress as usize * job.commands.len() / 101)
                 .min(job.commands.len().saturating_sub(1));
-            if let Some(line) = job.commands.get(step) {
+            if let Some(line) = job.commands.get(step).filter(|_| crate::term::debug()) {
                 frame.render_widget(
                     Paragraph::new(format!("\n$ {line}"))
                         .fg(DIM)
@@ -755,12 +782,32 @@ fn draw_modal(frame: &mut Frame, app: &App) {
                 ]),
                 head,
             );
-            frame.render_widget(comet(progress.width, app.tick), progress);
-            let lines: Vec<Line> = running
+            let part = running
                 .lines
                 .iter()
-                .map(|l| Line::from(l.clone()).fg(VIOLET))
-                .collect();
+                .rev()
+                .find_map(|l| crate::term::progress(l))
+                .and_then(|p| crate::term::fraction(&p));
+            match part {
+                Some(part) => frame.render_widget(bar(progress.width, part), progress),
+                None => frame.render_widget(comet(progress.width, app.tick), progress),
+            }
+            let lines: Vec<Line> = if crate::term::debug() {
+                running
+                    .lines
+                    .iter()
+                    .map(|l| Line::from(l.clone()).fg(VIOLET))
+                    .collect()
+            } else {
+                running
+                    .lines
+                    .iter()
+                    .rev()
+                    .find_map(|l| crate::term::progress(l))
+                    .map(|p| Line::from(format!("postęp: {p}")).fg(DIM))
+                    .into_iter()
+                    .collect()
+            };
             frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body);
             frame.render_widget(Line::from("Esc: przerwij").fg(DIM), hint);
         }
