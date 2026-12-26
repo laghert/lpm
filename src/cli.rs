@@ -29,6 +29,7 @@ pub const HELP: &str = "lpm – laghert package manager
   lpm search NAZWA --json    wyszukiwanie w formacie JSON
   lpm plan install|remove X  pokaż plan poleceń (ID z --from albo plik)
   lpm update           -u    zaktualizuj system, Flatpaki i używane kontenery
+  lpm update --containers    tylko programy z kontenerów i Twoje Flatpaki, bez systemu
   lpm refresh          -ref  odśwież listy pakietów
   lpm migrate                przenieś rejestr ~/.local/share/amethyst/apps.json
   lpm --ver                  wersja
@@ -82,6 +83,8 @@ pub struct Args {
     /// Pod jaką nazwą zapamiętać.
     pub alias: Option<String>,
     pub no_flatpak: bool,
+    /// `update --containers`: bez aktualizacji systemu (dla okna Amethyst).
+    pub containers: bool,
 }
 
 fn vendor_arg(name: &str) -> Result<Source, String> {
@@ -95,6 +98,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
     let (mut json, mut gui, mut alias, mut no_flatpak) = (false, false, None, false);
     let mut all = false;
     let mut debug = false;
+    let mut containers = false;
     let mut command: Option<&str> = None;
     let mut words = Vec::new();
     let mut rest = args.iter();
@@ -118,6 +122,10 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             }
             "--all" => {
                 all = true;
+                continue;
+            }
+            "--containers" => {
+                containers = true;
                 continue;
             }
             "--debug" => {
@@ -237,6 +245,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
         debug,
         alias,
         no_flatpak,
+        containers,
     })
 }
 
@@ -907,9 +916,19 @@ fn words(s: &[&str]) -> Step {
     s.iter().map(|w| w.to_string()).collect()
 }
 
-fn update(env: &Env, no_confirm: bool, gui: bool, json_mode: bool) -> Result<i32, String> {
-    let mut steps = vec![words(&["flatpak", "update"])];
-    let system_step = if system::is_crystalos() || env.ostree {
+fn update(
+    env: &Env,
+    no_confirm: bool,
+    gui: bool,
+    json_mode: bool,
+    only_programs: bool,
+) -> Result<i32, String> {
+    let mut steps = vec![if only_programs {
+        words(&["flatpak", "update", "--user"])
+    } else {
+        words(&["flatpak", "update"])
+    }];
+    let system_step = if !only_programs && (system::is_crystalos() || env.ostree) {
         Some(system::upgrade_step(gui))
     } else {
         None
@@ -917,10 +936,10 @@ fn update(env: &Env, no_confirm: bool, gui: bool, json_mode: bool) -> Result<i32
     if let Some(ref s) = system_step {
         steps.push(s.clone());
     }
-    if env.arch {
+    if env.arch && !only_programs {
         steps.push(words(&["sudo", "pacman", "-Syu"]));
     }
-    if env.snap {
+    if env.snap && !only_programs {
         steps.push(words(&["sudo", "snap", "refresh"]));
     }
     // Wszystkie używane kontenery z jednego rejestru (w tym `amethyst-*` i `lpm-*`).
@@ -1033,6 +1052,7 @@ pub fn run(args: Args) -> Result<i32, String> {
         debug: _,
         alias,
         no_flatpak,
+        containers,
     } = args;
     let how = How {
         from,
@@ -1121,7 +1141,7 @@ pub fn run(args: Args) -> Result<i32, String> {
         }
         Cmd::Run(name, extra) => run_one(&Env::detect(), &name, &extra, from).map(|()| 0),
         Cmd::List(filter, all) => list(&Env::detect(), &filter, all).map(|()| 0),
-        Cmd::Update => update(&Env::detect(), no_confirm, gui, json),
+        Cmd::Update => update(&Env::detect(), no_confirm, gui, json, containers),
         Cmd::Refresh => refresh(&Env::detect()).map(|()| 0),
         Cmd::Version => {
             println!("lpm {}", env!("CARGO_PKG_VERSION"));

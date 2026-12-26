@@ -240,6 +240,7 @@ nie przez `rpm-ostree upgrade`. Kod wyjścia `3` oznacza, że zepsuta wersja sys
 
 ```bash
 lpm update --gui --json
+lpm update --containers --gui --json   # bez aktualizacji systemu (okno Amethyst)
 ```
 
 ### Przykład zdarzeń NDJSON (pominięta zepsuta wersja)
