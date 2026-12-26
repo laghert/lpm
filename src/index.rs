@@ -1,4 +1,4 @@
-//! Lista pakietów Fedory w pamięci podręcznej, dla komputerów bez `dnf`.
+//! Lista pakietów Fedory i RPM Fusion w pamięci podręcznej, dla komputerów bez `dnf`.
 //! Pobierana z dl.fedoraproject.org (ok. 21 MB), odświeżana po tygodniu.
 
 use std::collections::BTreeMap;
@@ -11,9 +11,17 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const FEDORA: &str = "45";
-const MIRROR: &str = "https://dl.fedoraproject.org/pub/fedora/linux";
-/// Aktualizacje po wydaniu, żeby nowsze wersje nadpisały starsze.
-const REPOS: [&str; 2] = ["releases/45/Everything/x86_64/os", "updates/45/Everything/x86_64"];
+const FEDORA_MIRROR: &str = "https://dl.fedoraproject.org/pub/fedora/linux";
+const FUSION_MIRROR: &str = "https://download1.rpmfusion.org";
+/// Aktualizacje po wydaniu, żeby nowsze wersje nadpisały starsze. RPM Fusion: m.in. Steam i kodeki.
+const REPOS: [(&str, &str); 6] = [
+    (FEDORA_MIRROR, "releases/45/Everything/x86_64/os"),
+    (FEDORA_MIRROR, "updates/45/Everything/x86_64"),
+    (FUSION_MIRROR, "free/fedora/releases/45/Everything/x86_64/os"),
+    (FUSION_MIRROR, "free/fedora/updates/45/x86_64"),
+    (FUSION_MIRROR, "nonfree/fedora/releases/45/Everything/x86_64/os"),
+    (FUSION_MIRROR, "nonfree/fedora/updates/45/x86_64"),
+];
 const MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// Czy właśnie trwa pobieranie (do komunikatu w interfejsie).
@@ -52,7 +60,7 @@ pub fn load() -> Result<Arc<Vec<Entry>>, String> {
         return Ok(entries.clone());
     }
     let dir = cache_dir()?;
-    let file = dir.join(format!("fedora-{FEDORA}.tsv"));
+    let file = dir.join(format!("fedora-{FEDORA}-fusion.tsv"));
     if !fresh(&file) {
         DOWNLOADING.store(true, Ordering::Relaxed);
         let result = download(&dir, &file);
@@ -105,15 +113,20 @@ fn primary(repomd: &str) -> Option<(&str, &str)> {
 fn download(dir: &Path, target: &Path) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let mut packages = BTreeMap::new();
-    for (i, repo) in REPOS.iter().enumerate() {
-        let repomd = output(curl().arg(format!("{MIRROR}/{repo}/repodata/repomd.xml")))?;
+    for (i, (mirror, repo)) in REPOS.iter().enumerate() {
+        let repomd = output(curl().arg(format!("{mirror}/{repo}/repodata/repomd.xml")))?;
         let repomd = String::from_utf8_lossy(&repomd);
         let (href, sum) = primary(&repomd).ok_or("nieznany format repomd.xml")?;
-        if !href.ends_with(".zst") {
+        // Fedora pakuje listy zstd, RPM Fusion gzipem
+        let unpack = if href.ends_with(".zst") {
+            "zstd"
+        } else if href.ends_with(".gz") {
+            "gzip"
+        } else {
             return Err(format!("nieobsługiwana kompresja: {href}"));
-        }
+        };
         let part = dir.join(format!("primary-{i}-{}.part", std::process::id()));
-        let result = fetch_repo(&format!("{MIRROR}/{repo}/{href}"), sum, &part, &mut packages);
+        let result = fetch_repo(&format!("{mirror}/{repo}/{href}"), sum, unpack, &part, &mut packages);
         let _ = fs::remove_file(&part);
         result?;
     }
@@ -127,21 +140,21 @@ fn download(dir: &Path, target: &Path) -> Result<(), String> {
     fs::rename(&tmp, target).map_err(|e| e.to_string())
 }
 
-fn fetch_repo(url: &str, sum: &str, part: &Path, packages: &mut BTreeMap<String, Entry>) -> Result<(), String> {
+fn fetch_repo(url: &str, sum: &str, unpack: &str, part: &Path, packages: &mut BTreeMap<String, Entry>) -> Result<(), String> {
     output(curl().arg("--output").arg(part).arg(url))?;
     let actual = output(Command::new("sha256sum").arg(part))?;
     if !String::from_utf8_lossy(&actual).starts_with(sum) {
         return Err("suma kontrolna listy pakietów się nie zgadza".into());
     }
-    let mut zstd = Command::new("zstd")
+    let mut child = Command::new(unpack)
         .args(["-dcq", "--"])
         .arg(part)
         .stdout(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("zstd: {e}"))?;
-    let stdout = zstd.stdout.take().ok_or("zstd bez wyjścia")?;
+        .map_err(|e| format!("{unpack}: {e}"))?;
+    let stdout = child.stdout.take().ok_or("brak wyjścia z rozpakowywania")?;
     parse(BufReader::new(stdout), packages);
-    if !zstd.wait().map_err(|e| e.to_string())?.success() {
+    if !child.wait().map_err(|e| e.to_string())?.success() {
         return Err("nie udało się rozpakować listy".into());
     }
     Ok(())

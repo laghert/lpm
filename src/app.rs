@@ -1,7 +1,9 @@
 //! Stan programu, wyszukiwanie i obsługa klawiszy.
 
 use crate::demo::{catalog, Package, Source};
+use crate::install;
 use crate::search::{self, Backend, Reply};
+use crate::system;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -34,12 +36,22 @@ pub struct Job {
     pub changes: Vec<Change>,
     /// 0..=100
     pub progress: u16,
+    /// Argumenty `flatpak`, gdy zadanie ma się naprawdę wykonać.
+    pub real: Option<Vec<String>>,
+    /// Argumenty `sudo`, gdy instalujemy w systemie.
+    pub system: Option<Vec<String>>,
+    /// Ostrzeżenie pokazywane przed potwierdzeniem.
+    pub warning: Option<&'static str>,
 }
 
 pub enum Modal {
     None,
     Confirm(Job),
     Running(Job),
+    /// Prawdziwa instalacja albo usuwanie flatpaka.
+    Installing(Job, install::Running),
+    /// Czeka, aż pętla główna odda terminal `sudo`.
+    Terminal(Job),
     Done(String),
 }
 
@@ -60,12 +72,29 @@ pub struct Live {
     due: Option<Instant>,
     pub status: [(Backend, Status); 3],
     pub errors: Vec<String>,
-    installed: Vec<String>,
+    installed: Vec<(String, bool)>,
+    layered: Vec<String>,
+    remotes: Vec<(String, bool)>,
+    ostree: bool,
 }
 
 impl Live {
     fn status_all(status: Status) -> [(Backend, Status); 3] {
         search::BACKENDS.map(|b| (b, status))
+    }
+}
+
+impl Live {
+    fn mark(&self, pkg: &mut Package) {
+        pkg.installed = pkg
+            .variants
+            .iter()
+            .find(|v| match v.source {
+                Source::Ostree => self.layered.contains(&v.id),
+                Source::Flatpak => self.installed.iter().any(|(id, _)| *id == v.id),
+                _ => false,
+            })
+            .map(|v| v.source);
     }
 }
 
@@ -134,7 +163,10 @@ impl App {
             due: None,
             status: Live::status_all(Status::Idle),
             errors: Vec::new(),
-            installed: search::installed_flatpaks(),
+            installed: install::installed(),
+            layered: system::layered(),
+            remotes: install::remotes(),
+            ostree: system::available(),
         });
         app.packages.clear();
         app.query = query.to_string();
@@ -196,9 +228,7 @@ impl App {
             return;
         }
         for pkg in &mut self.packages {
-            if pkg.variants.iter().any(|v| v.source == Source::Flatpak && live.installed.contains(&v.id)) {
-                pkg.installed = Some(Source::Flatpak);
-            }
+            live.mark(pkg);
         }
         self.refresh();
         // zaznaczenie zostaje na tym samym programie, gdy dochodzą kolejne wyniki
@@ -298,8 +328,65 @@ impl App {
             Action::Remove => ("Usuwanie", source.remove_commands(&variant.id)),
             Action::Update => ("Aktualizacja", source.install_commands(variant)),
         };
+        let title = format!("{verb}: {} ({})", pkg.name, source.label());
+        let mut commands = commands;
+        let mut real = None;
+        if let Some(live) = &self.live
+            && source == Source::Flatpak
+            && action != Action::Update
+        {
+            let args = if action == Action::Install {
+                install::flatpak_args(&live.remotes, &variant.remote, &variant.id)
+            } else {
+                install::uninstall_args(&live.installed, &variant.id)
+            };
+            match args {
+                Ok(args) => {
+                    // pokazujemy dokładnie to, co zostanie uruchomione
+                    commands = vec![format!("flatpak {}", args.join(" "))];
+                    real = Some(args);
+                }
+                Err(e) => {
+                    self.modal = Modal::Done(e);
+                    return;
+                }
+            }
+        }
+        let mut system = None;
+        let mut warning = None;
+        if let Some(live) = &self.live
+            && source == Source::Ostree
+            && action != Action::Update
+        {
+            if !live.ostree {
+                self.modal = Modal::Done("Brak rpm-ostree: w systemie lpm działa tylko na CrystalOS i Fedorze Atomic.".into());
+                return;
+            }
+            let args = if action == Action::Install {
+                warning = system::updates_would_stop().then_some(
+                    "Po tej instalacji automatyczne aktualizacje CrystalOS (bootc upgrade) przestaną działać, dopóki pakiet tu jest.",
+                );
+                system::install_args(&variant.id)
+            } else {
+                warning = Some("Pakiet zniknie z systemu dopiero po restarcie.");
+                system::uninstall_args(&variant.id)
+            };
+            match args {
+                Ok(args) => {
+                    commands = vec![format!("sudo {}", args.join(" "))];
+                    system = Some(args);
+                }
+                Err(e) => {
+                    self.modal = Modal::Done(e);
+                    return;
+                }
+            }
+        }
         self.modal = Modal::Confirm(Job {
-            title: format!("{verb}: {} ({})", pkg.name, source.label()),
+            title,
+            system,
+            warning,
+            real,
             commands,
             changes: vec![Change { package: index, source, action }],
             progress: 0,
@@ -326,25 +413,42 @@ impl App {
         self.modal = if changes.is_empty() {
             Modal::Done("Wszystko jest aktualne.".into())
         } else {
-            Modal::Confirm(Job { title: format!("Aktualizacja {} programów", changes.len()), commands, changes, progress: 0 })
+            Modal::Confirm(Job { title: format!("Aktualizacja {} programów", changes.len()), commands, changes, progress: 0, real: None, system: None, warning: None })
         };
     }
 
     pub fn key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl && key.code == KeyCode::Char('c') {
+        if ctrl && key.code == KeyCode::Char('c') && !matches!(self.modal, Modal::Installing(..)) {
             self.quit = true;
             return;
         }
         match std::mem::replace(&mut self.modal, Modal::None) {
             Modal::Confirm(job) => match key.code {
-                // prawdziwe wyniki: tylko podgląd, bez symulowania instalacji
+                KeyCode::Enter if job.real.is_some() => {
+                    let args = job.real.clone().unwrap_or_default();
+                    self.modal = match install::Running::start("flatpak", &args) {
+                        Ok(running) => Modal::Installing(job, running),
+                        Err(e) => Modal::Done(e),
+                    };
+                }
+                KeyCode::Enter if job.system.is_some() => self.modal = Modal::Terminal(job),
+                // pozostałe źródła: tylko podgląd, bez symulowania instalacji
                 KeyCode::Enter if self.live.is_some() => {}
                 KeyCode::Enter => self.modal = Modal::Running(job),
                 KeyCode::Esc => {}
                 _ => self.modal = Modal::Confirm(job),
             },
-            // zadania w trakcie nie przerywamy
+            Modal::Installing(job, running) => {
+                if key.code == KeyCode::Esc || (ctrl && key.code == KeyCode::Char('c')) {
+                    // upuszczenie `running` zabija proces
+                    self.modal = Modal::Done(format!("Przerwano. {}", job.title));
+                } else {
+                    self.modal = Modal::Installing(job, running);
+                }
+            }
+            Modal::Terminal(job) => self.modal = Modal::Terminal(job),
+            // symulowanego zadania nie przerywamy
             Modal::Running(job) => self.modal = Modal::Running(job),
             Modal::Done(text) => {
                 if !matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
@@ -382,10 +486,48 @@ impl App {
         }
     }
 
+    fn poll_install(&mut self) {
+        let Modal::Installing(job, running) = &mut self.modal else { return };
+        let Some(result) = running.poll() else { return };
+        let (title, changes) = (job.title.clone(), job.changes.clone());
+        self.finish_install(title, changes, result);
+    }
+
+    /// Argumenty `sudo`, jeśli trzeba teraz oddać terminal.
+    pub fn terminal_job(&self) -> Option<Vec<String>> {
+        match &self.modal {
+            Modal::Terminal(job) => job.system.clone(),
+            _ => None,
+        }
+    }
+
+    pub fn finish_terminal(&mut self, result: Result<(), String>) {
+        let Modal::Terminal(job) = std::mem::replace(&mut self.modal, Modal::None) else { return };
+        self.finish_install(job.title, job.changes, result);
+    }
+
+    fn finish_install(&mut self, title: String, changes: Vec<Change>, result: Result<(), String>) {
+        self.modal = match result {
+            Ok(()) => {
+                // stan czytamy od nowa z systemu, zamiast zgadywać
+                if let Some(live) = &mut self.live {
+                    live.installed = install::installed();
+                    live.layered = system::layered();
+                    for change in &changes {
+                        live.mark(&mut self.packages[change.package]);
+                    }
+                }
+                Modal::Done(format!("Gotowe. {title}"))
+            }
+            Err(e) => Modal::Done(format!("Nie udało się: {e}")),
+        };
+    }
+
     /// Posuwa symulowane zadanie; wywoływane co klatkę.
     pub fn advance(&mut self) {
         self.tick = self.tick.wrapping_add(1);
         self.poll_search();
+        self.poll_install();
         let Modal::Running(job) = &mut self.modal else { return };
         job.progress = (job.progress + 3).min(100);
         if job.progress < 100 {

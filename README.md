@@ -3,11 +3,14 @@
 Jeden menedżer pakietów z interfejsem w terminalu: system (`rpm-ostree --apply-live`), Flatpak,
 distrobox (deb, rpm, pacman, AUR) i programy dla Windows przez Lutrisa.
 
-**Na razie tylko wyszukuje.** `Enter` pokazuje polecenie, ale niczego nie uruchamia.
+**Instaluje i usuwa flatpaki i pakiety systemowe**, po potwierdzeniu. System: `sudo rpm-ostree install
+--apply-live` (tylko Fedora Atomic i CrystalOS; CrystalOS przestaje się po tym sam aktualizować,
+dopóki aktualizator używa `bootc upgrade`). Flatpaki (`--user`, a gdy repozytorium jest tylko
+systemowe, `--system`). Dla kontenerów i AUR `Enter` pokazuje polecenie, ale niczego nie uruchamia.
 
 - **flatpak:** `flatpak search`
-- **rpm:** `dnf repoquery`; bez `dnf` lista pakietów Fedory 45 z dl.fedoraproject.org (ok. 21 MB,
-  w `~/.cache/lpm`, odświeżana po tygodniu; potrzebne `curl`, `zstd`, `sha256sum`)
+- **rpm:** `dnf repoquery`; bez `dnf` lista pakietów Fedory 45 i RPM Fusion (ok. 22 MB,
+  w `~/.cache/lpm`, odświeżana po tygodniu; potrzebne `curl`, `zstd`, `gzip`, `sha256sum`)
 - **aur:** publiczne API `aur.archlinux.org` (przez `curl`)
 
 ```bash

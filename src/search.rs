@@ -227,13 +227,6 @@ pub fn merge(packages: &mut Vec<Package>, hits: Vec<Hit>) {
     }
 }
 
-/// Identyfikatory zainstalowanych flatpaków, do oznaczenia „✓”.
-pub fn installed_flatpaks() -> Vec<String> {
-    run("flatpak", &["list", "--app", "--columns=application"])
-        .map(|out| out.lines().map(str::to_string).collect())
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

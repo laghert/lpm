@@ -110,7 +110,7 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
         status.push(Span::raw(format!("{text}   ")).fg(color));
     }
     if crate::index::DOWNLOADING.load(std::sync::atomic::Ordering::Relaxed) {
-        status.push(Span::raw("pobieram listę pakietów Fedory (ok. 21 MB)…   ").fg(PINK));
+        status.push(Span::raw("pobieram listę pakietów Fedory i RPM Fusion (ok. 22 MB)…   ").fg(PINK));
     }
     status.extend(live.errors.iter().map(|e| Span::raw(format!("{e}   ")).fg(AMBER)));
     frame.render_widget(Line::from(status), second);
@@ -211,8 +211,9 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     ] {
         // przy prawdziwych wynikach nie ma czego instalować ani usuwać
         let label = match (app.live.is_some(), key) {
-            (true, "Del" | "Ctrl+U" | "Tab") => continue,
-            (true, "Enter") => "pokaż polecenie",
+            (true, "Ctrl+U" | "Tab") => continue,
+            (true, "Enter") => "instaluj (rpm, flatpak)",
+            (true, "Del") => "usuń",
             _ => label,
         };
         spans.push(Span::raw(key).fg(PINK).bold());
@@ -251,11 +252,21 @@ fn draw_modal(frame: &mut Frame, app: &App) {
                 lines.push(Line::from(""));
                 lines.push(Line::from("⚠ Potrzebny instalator .exe. W demo udajemy, że leży w Pobranych.").fg(AMBER));
             }
+            if let Some(warning) = job.warning {
+                lines.push(Line::from(""));
+                lines.push(Line::from(format!("⚠ {warning}")).fg(AMBER));
+            }
             lines.push(Line::from(""));
-            let hint = if app.live.is_some() { "Nic nie zostało uruchomione.    Esc: zamknij" } else { "Enter: wykonaj    Esc: anuluj" };
+            let hint = if job.real.is_some() || job.system.is_some() {
+                "Enter: wykonaj naprawdę    Esc: anuluj"
+            } else if app.live.is_some() {
+                "Tego lpm jeszcze nie wykonuje, to tylko podgląd.    Esc: zamknij"
+            } else {
+                "Enter: wykonaj    Esc: anuluj"
+            };
             lines.push(Line::from(hint).fg(DIM));
             // długie polecenia się zawijają, stąd zapas
-            let height = (lines.len() + job.commands.len() + 2) as u16;
+            let height = (lines.len() + job.commands.len() + 3) as u16;
             let inner = popup(frame, height, "potwierdź");
             frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
         }
@@ -275,6 +286,23 @@ fn draw_modal(frame: &mut Frame, app: &App) {
                 Paragraph::new(format!("\n$ {}", job.commands[step])).fg(DIM).wrap(Wrap { trim: false }),
                 command,
             );
+        }
+        // interfejs zaraz się schowa i odda terminal
+        Modal::Terminal(_) => {}
+        Modal::Installing(job, running) => {
+            let inner = popup(frame, 11, "pracuję");
+            const SPIN: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
+            let spin = SPIN[(app.tick / 3) as usize % SPIN.len()];
+            let secs = running.started.elapsed().as_secs();
+            let mut lines = vec![
+                Line::from(vec![Span::raw(format!("{spin} ")).fg(PINK), job.title.clone().bold()]),
+                Line::from(format!("trwa {}:{:02}, duże programy pobierają się długo", secs / 60, secs % 60)).fg(DIM),
+                Line::from(""),
+            ];
+            lines.extend(running.lines.iter().map(|l| Line::from(l.clone()).fg(VIOLET)));
+            let [body, hint] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body);
+            frame.render_widget(Line::from("Esc: przerwij").fg(DIM), hint);
         }
         Modal::Done(text) => {
             let inner = popup(frame, 6, "lpm");

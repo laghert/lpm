@@ -1,10 +1,12 @@
 //! lpm: jeden menedżer pakietów dla systemu, Flatpaka, distroboxa i programów z Windows.
-//! Na razie tylko wyszukuje: niczego nie instaluje. `--demo` pokazuje instalacje na niby.
+//! Instaluje flatpaki i pakiety systemowe; pozostałe źródła pokazują polecenie. `--demo`: wszystko na niby.
 
 mod app;
 mod demo;
 mod index;
+mod install;
 mod search;
+mod system;
 mod ui;
 
 use crossterm::event::{self, Event, KeyEventKind};
@@ -13,12 +15,12 @@ use std::time::Duration;
 
 const HELP: &str = "lpm
 
-  lpm                 szukaj w rpm, Flatpaku i AUR (tylko odczyt)
+  lpm                 szukaj w rpm, Flatpaku i AUR
   lpm NAZWA           od razu z wyszukiwaniem
   lpm search NAZWA    to samo
   lpm --demo          przykładowe dane i symulowane instalacje
 
-lpm niczego nie instaluje ani nie usuwa. Zapytanie trafia do AUR. Bez dnf lista pakietów Fedory (ok. 21 MB) jest pobierana
+Instaluje i usuwa flatpaki i pakiety systemowe (rpm-ostree), po potwierdzeniu; reszta to podgląd. Zapytanie trafia do AUR. Bez dnf lista pakietów Fedory i RPM Fusion (ok. 22 MB) jest pobierana
 do ~/.cache/lpm i odświeżana po tygodniu.";
 
 fn main() -> std::io::Result<()> {
@@ -42,6 +44,12 @@ fn main() -> std::io::Result<()> {
     let mut terminal = ratatui::init();
     let result = (|| -> std::io::Result<()> {
         while !app.quit {
+            if let Some(args) = app.terminal_job() {
+                ratatui::restore();
+                let result = system::run_in_terminal(&args);
+                terminal = ratatui::init();
+                app.finish_terminal(result);
+            }
             terminal.draw(|frame| ui::draw(frame, &app))?;
             if event::poll(Duration::from_millis(33))?
                 && let Event::Key(key) = event::read()?
