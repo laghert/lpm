@@ -1,52 +1,56 @@
 //! lpm: jeden menedżer pakietów dla systemu, Flatpaka, distroboxa i programów z Windows.
-//! Instaluje flatpaki i pakiety systemowe; pozostałe źródła pokazują polecenie. `--demo`: wszystko na niby.
+//! Pamięta, co zainstalował. `--demo`: przykładowe dane, wszystko na niby.
 
 mod app;
+mod backend;
+mod cli;
 mod demo;
+mod history;
 mod index;
 mod install;
 mod search;
 mod system;
+mod ubuntu;
 mod ui;
 
 use crossterm::event::{self, Event, KeyEventKind};
 use std::io::IsTerminal;
 use std::time::Duration;
 
-const HELP: &str = "lpm
-
-  lpm                 szukaj w rpm, Flatpaku i AUR
-  lpm NAZWA           od razu z wyszukiwaniem
-  lpm search NAZWA    to samo
-  lpm --demo          przykładowe dane i symulowane instalacje
-
-Instaluje i usuwa flatpaki i pakiety systemowe (rpm-ostree), po potwierdzeniu; reszta to podgląd. Zapytanie trafia do AUR. Bez dnf lista pakietów Fedory i RPM Fusion (ok. 22 MB) jest pobierana
-do ~/.cache/lpm i odświeżana po tygodniu.";
-
 fn main() -> std::io::Result<()> {
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("{HELP}");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let fail = |message: String| -> ! {
+        eprintln!("lpm: {message}");
+        std::process::exit(1);
+    };
+    let parsed = cli::parse(&args).unwrap_or_else(|e| fail(e));
+    let (query, demo) = if let cli::Cmd::Tui { query, demo } = &parsed.cmd {
+        (query.clone(), *demo)
+    } else {
+        if let Err(e) = cli::run(parsed) {
+            fail(e);
+        }
         return Ok(());
-    }
-    let demo = args.iter().any(|a| a == "--demo");
-    args.retain(|a| a != "--demo");
-    if matches!(args.first().map(String::as_str), Some("search" | "install")) {
-        args.remove(0);
-    }
+    };
     if !std::io::stdout().is_terminal() {
         eprintln!("lpm potrzebuje terminala.");
         std::process::exit(1);
     }
 
-    let query = args.join(" ");
-    let mut app = if demo { app::App::new(&query) } else { app::App::live(&query) };
+    let mut app = if demo {
+        app::App::new(&query)
+    } else {
+        app::App::live(&query)
+    };
     let mut terminal = ratatui::init();
     let result = (|| -> std::io::Result<()> {
         while !app.quit {
-            if let Some(args) = app.terminal_job() {
+            if let Some(steps) = app.terminal_job() {
                 ratatui::restore();
-                let result = system::run_in_terminal(&args);
+                println!();
+                let result = backend::execute(&steps);
+                println!("\nNaciśnij Enter, aby wrócić do lpm.");
+                let _ = std::io::stdin().read_line(&mut String::new());
                 terminal = ratatui::init();
                 app.finish_terminal(result);
             }

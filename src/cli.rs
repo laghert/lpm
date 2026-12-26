@@ -1,0 +1,709 @@
+//! Komendy bez interfejsu: install, remove, run, list, update, refresh.
+
+use crate::backend::{self, Env, Step};
+use crate::demo::{Source, Variant};
+use crate::history::{self, Entry};
+use crate::search::{self, Backend, Hit};
+use crate::{index, install, system, ubuntu};
+use std::io::{BufRead, IsTerminal, Write};
+
+pub const HELP: &str = "lpm – laghert package manager
+
+  lpm                        interfejs z wyszukiwaniem
+  lpm NAZWA                  interfejs od razu z zapytaniem
+  lpm install NAZWA…   -i    zainstaluj
+  lpm remove NAZWA…    -r    usuń
+  lpm run NAZWA [ARG…]       uruchom zainstalowany program
+  lpm list             -l    co zainstalowałem przez lpm
+  lpm update           -u    zaktualizuj wszystko
+  lpm refresh          -ref  odśwież listy pakietów
+  lpm --ver                  wersja
+  lpm --demo                 przykładowe dane, instalacje na niby
+
+  --from ŹRÓDŁO              system, flatpak, snap, ubuntu, pacman albo aur
+  --nc, --no-confirm         nie pytaj o potwierdzenie";
+
+#[derive(Debug, PartialEq)]
+pub enum Cmd {
+    Tui { query: String, demo: bool },
+    Install(Vec<String>),
+    Remove(Vec<String>),
+    Run(String, Vec<String>),
+    List,
+    Update,
+    Refresh,
+    Version,
+    Help,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Args {
+    pub cmd: Cmd,
+    pub no_confirm: bool,
+    pub from: Option<Source>,
+}
+
+pub fn parse(args: &[String]) -> Result<Args, String> {
+    let (mut no_confirm, mut demo, mut from) = (false, false, None);
+    let mut command: Option<&str> = None;
+    let mut words = Vec::new();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        // po `run NAZWA` wszystko należy do uruchamianego programu
+        if command == Some("run") && !words.is_empty() {
+            if arg != "--" {
+                words.push(arg.clone());
+            }
+            words.extend(rest.by_ref().cloned());
+            break;
+        }
+        let found = match arg.as_str() {
+            "--nc" | "--no-confirm" => {
+                no_confirm = true;
+                continue;
+            }
+            "--demo" => {
+                demo = true;
+                continue;
+            }
+            "--from" => {
+                let label = rest.next().ok_or("po --from podaj źródło")?;
+                from = Some(
+                    Source::from_label(label).ok_or_else(|| format!("nieznane źródło: {label}"))?,
+                );
+                continue;
+            }
+            "-h" | "--help" => "help",
+            "--ver" | "--version" | "-V" => "version",
+            "-i" => "install",
+            "-r" => "remove",
+            "-l" => "list",
+            "-u" => "update",
+            "-ref" => "refresh",
+            // literówka w przełączniku nie może po cichu zmienić znaczenia polecenia
+            a if a.starts_with('-') => return Err(format!("nieznana opcja: {a}")),
+            a @ ("install" | "remove" | "run" | "list" | "update" | "refresh" | "search")
+                if command.is_none() && words.is_empty() =>
+            {
+                a
+            }
+            a => {
+                words.push(a.to_string());
+                continue;
+            }
+        };
+        if command.is_some_and(|c| c != found) {
+            return Err("podaj jedno polecenie naraz".into());
+        }
+        command = Some(found);
+    }
+    let no_extra = |cmd: Cmd| {
+        if words.is_empty() {
+            Ok(cmd)
+        } else {
+            Err(format!("niepotrzebne argumenty: {}", words.join(" ")))
+        }
+    };
+    let cmd = match command {
+        Some("help") => Cmd::Help,
+        Some("version") => Cmd::Version,
+        Some("list") => no_extra(Cmd::List)?,
+        Some("update") => no_extra(Cmd::Update)?,
+        Some("refresh") => no_extra(Cmd::Refresh)?,
+        Some("run") => match words.split_first() {
+            Some((name, extra)) => Cmd::Run(name.clone(), extra.to_vec()),
+            None => return Err("co uruchomić? np. lpm run vlc".into()),
+        },
+        // samo „lpm install” otwiera interfejs, żeby było z czego wybrać
+        Some("install") if !words.is_empty() => Cmd::Install(words.clone()),
+        Some("remove") if !words.is_empty() => Cmd::Remove(words.clone()),
+        Some("remove") => return Err("co usunąć? np. lpm remove vlc".into()),
+        _ => Cmd::Tui {
+            query: words.join(" "),
+            demo,
+        },
+    };
+    Ok(Args {
+        cmd,
+        no_confirm,
+        from,
+    })
+}
+
+fn paint(code: &str, text: &str) -> String {
+    if std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none() {
+        format!("\x1b[{code}m{text}\x1b[0m")
+    } else {
+        text.to_string()
+    }
+}
+
+fn step(text: &str) {
+    println!("{} {}", paint("1;38;2;255;143;208", "◆"), paint("1", text));
+}
+
+fn note(text: &str) {
+    println!("  {}", paint("38;2;128;120;156", text));
+}
+
+fn ask(question: &str) -> Result<String, String> {
+    if !std::io::stdin().is_terminal() {
+        return Err("nie ma kogo zapytać; dodaj --no-confirm".into());
+    }
+    print!("{} {question} ", paint("1;38;2;255;143;208", "?"));
+    std::io::stdout().flush().map_err(|e| e.to_string())?;
+    let mut answer = String::new();
+    let read = std::io::stdin()
+        .lock()
+        .read_line(&mut answer)
+        .map_err(|e| e.to_string())?;
+    // koniec wejścia (Ctrl+D) to nie zgoda
+    if read == 0 {
+        return Err("przerwano".into());
+    }
+    Ok(answer.trim().to_lowercase())
+}
+
+fn confirm(steps: &[Step], no_confirm: bool) -> Result<(), String> {
+    for s in steps {
+        println!(
+            "{}",
+            paint("38;2;166;74;203", &format!("$ {}", s.join(" ")))
+        );
+    }
+    if no_confirm
+        || matches!(
+            ask("Kontynuować? [T/n]")?.as_str(),
+            "" | "t" | "tak" | "y" | "yes"
+        )
+    {
+        Ok(())
+    } else {
+        Err("anulowano".into())
+    }
+}
+
+/// Wyłącza pytania programu, który uruchamiamy.
+fn assume_yes(mut step: Step) -> Step {
+    let program = step
+        .iter()
+        .find(|w| {
+            matches!(
+                w.as_str(),
+                "flatpak" | "pacman" | "paru" | "yay" | "apt-get" | "dnf"
+            )
+        })
+        .cloned();
+    match program.as_deref() {
+        Some("flatpak") => {
+            step.retain(|w| w != "--noninteractive");
+            step.push("--assumeyes".into());
+        }
+        Some("pacman" | "paru" | "yay") => step.push("--noconfirm".into()),
+        Some("apt-get" | "dnf") => step.push("-y".into()),
+        _ => {}
+    }
+    step
+}
+
+fn prepared(steps: Vec<Step>, no_confirm: bool) -> Vec<Step> {
+    steps
+        .into_iter()
+        .map(|s| {
+            // flatpak nie pyta: zgodę już mamy, a tak pokazuje sam postęp
+            if no_confirm || s.first().is_some_and(|p| p == "flatpak") {
+                assume_yes(s)
+            } else {
+                s
+            }
+        })
+        .collect()
+}
+
+/// Czy wynik to dokładnie to, o co prosi nazwa. Nazwom flatpaków spoza Flathuba nie ufamy.
+fn exact(hit: &Hit, name: &str) -> bool {
+    let id = &hit.variant.id;
+    if id == name {
+        return true;
+    }
+    hit.variant.source == Source::Flatpak
+        && hit.variant.remote == "flathub"
+        && (hit.name.eq_ignore_ascii_case(name)
+            || id
+                .rsplit('.')
+                .next()
+                .is_some_and(|last| last.eq_ignore_ascii_case(name)))
+}
+
+fn backend_for(source: Source) -> Option<Backend> {
+    Some(match source {
+        Source::Ostree => Backend::Rpm,
+        Source::Flatpak => Backend::Flatpak,
+        Source::Snap => Backend::Snap,
+        Source::Deb => Backend::Ubuntu,
+        Source::Arch => Backend::Pacman,
+        Source::Aur => Backend::Aur,
+        Source::Rpm | Source::Windows => return None,
+    })
+}
+
+/// Dokładne trafienia we wszystkich źródłach, z których da się tu instalować, w kolejności priorytetu.
+fn candidates(env: &Env, name: &str, from: Option<Source>) -> Vec<Variant> {
+    use Source::*;
+    let mut found = Vec::new();
+    for source in [Ostree, Flatpak, Snap, Arch, Deb, Aur] {
+        if from.is_some_and(|f| f != source) {
+            continue;
+        }
+        if let Err(why) = env.usable(source) {
+            if from.is_some() {
+                note(why);
+            }
+            continue;
+        }
+        let Some(backend) = backend_for(source) else {
+            continue;
+        };
+        // AUR pytamy tylko, gdy nigdzie indziej tego nie ma albo ktoś o niego prosi
+        if source == Aur && from.is_none() && !found.is_empty() {
+            continue;
+        }
+        match backend.search(name) {
+            Ok(hits) => found.extend(
+                hits.into_iter()
+                    .filter(|h| h.variant.source == source && exact(h, name))
+                    .map(|h| h.variant),
+            ),
+            Err(e) => note(&format!("{}: {e}", backend.label())),
+        }
+        // nie pobieramy listy Ubuntu, gdy program jest już gdzie indziej
+        if source == Arch && from.is_none() && !found.is_empty() {
+            break;
+        }
+    }
+    found
+}
+
+fn suggest(name: &str) {
+    let mut names = Vec::new();
+    for backend in [
+        Backend::Flatpak,
+        Backend::Pacman,
+        Backend::Snap,
+        Backend::Aur,
+    ] {
+        for hit in backend.search(name).unwrap_or_default().into_iter().take(3) {
+            names.push(format!(
+                "{:<8} {}",
+                hit.variant.source.label(),
+                hit.variant.id
+            ));
+        }
+    }
+    if !names.is_empty() {
+        note("Podobne:");
+        names.iter().for_each(|n| note(&format!("  {n}")));
+    }
+}
+
+fn choose<T>(mut options: Vec<T>, labels: &[String], first: bool) -> Result<T, String> {
+    let mut pick = 0;
+    if options.len() > 1 {
+        for (i, label) in labels.iter().enumerate() {
+            println!(
+                "  {} {label}",
+                paint("1;38;2;255;143;208", &format!("{})", i + 1))
+            );
+        }
+        if !first {
+            let answer = ask(&format!("Które? [1-{}, Enter = 1]", options.len()))?;
+            if !answer.is_empty() {
+                pick = answer
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (1..=options.len()).contains(n))
+                    .ok_or("nie ma takiego numeru")?
+                    - 1;
+            }
+        }
+    }
+    Ok(options.swap_remove(pick))
+}
+
+fn install_one(
+    env: &Env,
+    name: &str,
+    from: Option<Source>,
+    no_confirm: bool,
+) -> Result<(), String> {
+    step(&format!("Szukam: {name}"));
+    let found = candidates(env, name, from);
+    if found.is_empty() {
+        suggest(name);
+        return Err(format!("nie znalazłem „{name}” do zainstalowania"));
+    }
+    // skryptów z AUR nie wybieramy za nikogo
+    if no_confirm && from.is_none() && found[0].source == Source::Aur {
+        return Err(format!(
+            "„{name}” jest tylko w AUR; bez pytania zainstaluję go z --from aur"
+        ));
+    }
+    let labels: Vec<String> = found
+        .iter()
+        .map(|v| format!("{:<8} {} {}", v.source.label(), v.id, v.version))
+        .collect();
+    if found.len() == 1 {
+        note(&labels[0]);
+    }
+    let variant = choose(found, &labels, no_confirm)?;
+    let steps = prepared(backend::install(env, &variant)?, no_confirm);
+    if variant.source == Source::Ostree && system::updates_would_stop() {
+        note(
+            "Uwaga: po tym automatyczne aktualizacje CrystalOS (bootc upgrade) przestaną działać.",
+        );
+    }
+    confirm(&steps, no_confirm)?;
+    backend::execute(&steps)?;
+    step(&format!("Zainstalowano: {name}"));
+    if let Err(e) = history::add(name, variant.source, &variant.id) {
+        note(&format!("nie zapisałem w pamięci: {e}"));
+    }
+    Ok(())
+}
+
+/// Zainstalowany program o tej nazwie: najpierw z pamięci, potem z samego systemu.
+fn installed(env: &Env, name: &str, from: Option<Source>) -> Vec<Entry> {
+    let wanted = |s: Source| from.is_none_or(|f| f == s);
+    let remembered = history::load();
+    let mut found: Vec<Entry> = history::matching(&remembered, name)
+        .into_iter()
+        .filter(|e| wanted(e.source))
+        .filter(|e| {
+            let gone = backend::still_installed(env, e.source, &e.id) == Some(false);
+            // ktoś usunął go poza lpm
+            if gone {
+                let _ = history::forget(e.source, &e.id);
+            }
+            !gone
+        })
+        .cloned()
+        .collect();
+    if !found.is_empty() {
+        return found;
+    }
+    let entry = |source, id: &str| Entry {
+        name: name.to_string(),
+        source,
+        id: id.to_string(),
+    };
+    if wanted(Source::Flatpak) {
+        for (id, _) in install::installed() {
+            if !history::matching(&[entry(Source::Flatpak, &id)], name).is_empty()
+                && (id == name
+                    || id
+                        .rsplit('.')
+                        .next()
+                        .is_some_and(|l| l.eq_ignore_ascii_case(name)))
+            {
+                found.push(entry(Source::Flatpak, &id));
+            }
+        }
+    }
+    for source in [Source::Ostree, Source::Arch, Source::Snap] {
+        if wanted(source)
+            && backend::safe(name)
+            && backend::still_installed(env, source, name) == Some(true)
+        {
+            found.push(entry(source, name));
+        }
+    }
+    found
+}
+
+fn one_installed(
+    env: &Env,
+    name: &str,
+    from: Option<Source>,
+    first: bool,
+) -> Result<Entry, String> {
+    let found = installed(env, name, from);
+    if found.is_empty() {
+        return Err(format!("„{name}” nie jest zainstalowany"));
+    }
+    let labels: Vec<String> = found
+        .iter()
+        .map(|e| format!("{:<8} {}", e.source.label(), e.id))
+        .collect();
+    choose(found, &labels, first)
+}
+
+fn remove_one(env: &Env, name: &str, from: Option<Source>, no_confirm: bool) -> Result<(), String> {
+    // przy usuwaniu bez pytania nie zgadujemy, który z kilku
+    if no_confirm && installed(env, name, from).len() > 1 {
+        return Err(format!(
+            "„{name}” pochodzi z kilku źródeł, wskaż jedno przez --from"
+        ));
+    }
+    let entry = one_installed(env, name, from, false)?;
+    let steps = prepared(backend::remove(env, entry.source, &entry.id)?, no_confirm);
+    step(&format!("Usuwam: {name} ({})", entry.source.label()));
+    confirm(&steps, no_confirm)?;
+    backend::execute(&steps)?;
+    step(if entry.source == Source::Ostree {
+        "Usunięto, zniknie po restarcie."
+    } else {
+        "Usunięto."
+    });
+    history::forget(entry.source, &entry.id)
+}
+
+fn run_one(env: &Env, name: &str, extra: &[String], from: Option<Source>) -> Result<(), String> {
+    // uruchomienie nie wymaga pytania: bierzemy ostatnio zainstalowany
+    let entry = installed(env, name, from)
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("„{name}” nie jest zainstalowany; spróbuj lpm install {name}"))?;
+    let command = backend::run(env, entry.source, &entry.id, extra)?;
+    let (program, args) = command.split_first().ok_or("puste polecenie")?;
+    let status = std::process::Command::new(program)
+        .args(args)
+        .status()
+        .map_err(|e| format!("{program}: {e}"))?;
+    std::process::exit(status.code().unwrap_or(1));
+}
+
+fn list(env: &Env) -> Result<(), String> {
+    let entries = history::load();
+    if entries.is_empty() {
+        note("lpm jeszcze niczego nie zainstalował.");
+        return Ok(());
+    }
+    step("Zainstalowane przez lpm");
+    for e in entries {
+        let mark = match backend::still_installed(env, e.source, &e.id) {
+            Some(true) => paint("38;2;120;220;150", "✓"),
+            Some(false) => paint("38;2;245;196;81", "✗"),
+            None => "·".into(),
+        };
+        println!("  {mark} {:<24} {:<8} {}", e.name, e.source.label(), e.id);
+    }
+    Ok(())
+}
+
+fn words(s: &[&str]) -> Step {
+    s.iter().map(|w| w.to_string()).collect()
+}
+
+fn update(env: &Env, no_confirm: bool) -> Result<(), String> {
+    let mut steps = vec![words(&["flatpak", "update"])];
+    if env.ostree {
+        steps.push(words(&["sudo", "rpm-ostree", "upgrade"]));
+    }
+    if env.arch {
+        steps.push(words(&["sudo", "pacman", "-Syu"]));
+    }
+    if env.snap {
+        steps.push(words(&["sudo", "snap", "refresh"]));
+    }
+    // tylko kontenery, których już używasz
+    let used = |source| history::load().iter().any(|e| e.source == source);
+    if env.distrobox && used(Source::Deb) {
+        steps.push(words(&[
+            "distrobox",
+            "enter",
+            "lpm-ubuntu",
+            "--",
+            "sudo",
+            "apt-get",
+            "update",
+        ]));
+        steps.push(words(&[
+            "distrobox",
+            "enter",
+            "lpm-ubuntu",
+            "--",
+            "sudo",
+            "apt-get",
+            "upgrade",
+        ]));
+    }
+    if env.distrobox && !env.arch && used(Source::Arch) {
+        steps.push(words(&[
+            "distrobox",
+            "enter",
+            "lpm-arch",
+            "--",
+            "sudo",
+            "pacman",
+            "-Syu",
+        ]));
+    }
+    let steps = prepared(steps, no_confirm);
+    step("Aktualizacja wszystkiego");
+    confirm(&steps, no_confirm)?;
+    // błąd jednego źródła nie zatrzymuje pozostałych
+    let mut failed = Vec::new();
+    for s in &steps {
+        if let Err(e) = backend::execute(std::slice::from_ref(s)) {
+            failed.push(e);
+        }
+    }
+    if !failed.is_empty() {
+        return Err(failed.join("; "));
+    }
+    step("Aktualne.");
+    Ok(())
+}
+
+fn refresh(env: &Env) -> Result<(), String> {
+    step("Odświeżam listy pakietów");
+    let flatpak = backend::execute(&[words(&["flatpak", "update", "--appstream"])]);
+    let rpm = if env.ostree {
+        backend::execute(&[words(&["rpm-ostree", "refresh-md"])])
+    } else if search::has_dnf() {
+        backend::execute(&[words(&["dnf", "makecache", "--refresh"])])
+    } else {
+        note("pobieram listę Fedory i RPM Fusion (ok. 22 MB)…");
+        index::refresh().map(|count| note(&format!("pakietów: {count}")))
+    };
+    let deb = ubuntu::refresh();
+    flatpak.and(rpm).and(deb)?;
+    step("Gotowe.");
+    Ok(())
+}
+
+pub fn run(args: Args) -> Result<(), String> {
+    let Args {
+        cmd,
+        no_confirm,
+        from,
+    } = args;
+    match cmd {
+        Cmd::Install(names) => {
+            let env = Env::detect();
+            names
+                .iter()
+                .try_for_each(|n| install_one(&env, n, from, no_confirm))
+        }
+        Cmd::Remove(names) => {
+            let env = Env::detect();
+            names
+                .iter()
+                .try_for_each(|n| remove_one(&env, n, from, no_confirm))
+        }
+        Cmd::Run(name, extra) => run_one(&Env::detect(), &name, &extra, from),
+        Cmd::List => list(&Env::detect()),
+        Cmd::Update => update(&Env::detect(), no_confirm),
+        Cmd::Refresh => refresh(&Env::detect()),
+        Cmd::Version => {
+            println!("lpm {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Cmd::Help => {
+            println!("{HELP}");
+            Ok(())
+        }
+        Cmd::Tui { .. } => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(line: &str) -> Result<Args, String> {
+        parse(
+            &line
+                .split_whitespace()
+                .map(String::from)
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn long_and_short_forms() {
+        for line in ["install vlc htop", "-i vlc htop"] {
+            assert_eq!(
+                p(line).unwrap().cmd,
+                Cmd::Install(vec!["vlc".into(), "htop".into()])
+            );
+        }
+        assert_eq!(p("-r vlc").unwrap().cmd, Cmd::Remove(vec!["vlc".into()]));
+        assert_eq!(p("-u").unwrap().cmd, Cmd::Update);
+        assert_eq!(p("-ref").unwrap().cmd, Cmd::Refresh);
+        assert_eq!(p("--ver").unwrap().cmd, Cmd::Version);
+        assert_eq!(p("list").unwrap().cmd, Cmd::List);
+        assert!(p("install --nc vlc").unwrap().no_confirm);
+        assert_eq!(p("-i htop --from pacman").unwrap().from, Some(Source::Arch));
+    }
+
+    #[test]
+    fn run_passes_options_to_the_program() {
+        let parsed = p("run htop -d 5 --nc").unwrap();
+        assert_eq!(
+            parsed.cmd,
+            Cmd::Run("htop".into(), vec!["-d".into(), "5".into(), "--nc".into()])
+        );
+        assert!(!parsed.no_confirm);
+        assert_eq!(
+            p("run vlc -- a.mp4").unwrap().cmd,
+            Cmd::Run("vlc".into(), vec!["a.mp4".into()])
+        );
+        assert!(p("run").is_err());
+    }
+
+    #[test]
+    fn bare_install_and_search_open_the_interface() {
+        assert_eq!(
+            p("install").unwrap().cmd,
+            Cmd::Tui {
+                query: String::new(),
+                demo: false
+            }
+        );
+        assert_eq!(
+            p("steam").unwrap().cmd,
+            Cmd::Tui {
+                query: "steam".into(),
+                demo: false
+            }
+        );
+    }
+
+    #[test]
+    fn mistakes_are_errors() {
+        assert!(p("install vlc --no-confrim").is_err());
+        assert!(p("-i -r vlc").is_err());
+        assert!(p("update vlc").is_err());
+        assert!(p("remove").is_err());
+        assert!(p("-i vlc --from brew").is_err());
+    }
+
+    #[test]
+    fn names_are_trusted_only_from_flathub() {
+        let mut hit = Hit {
+            name: "Firefox".into(),
+            summary: String::new(),
+            popularity: 0.0,
+            variant: Variant::new(Source::Flatpak, "org.mozilla.firefox", "1", 0),
+        };
+        assert!(exact(&hit, "firefox"));
+        hit.variant.remote = "other".into();
+        assert!(!exact(&hit, "firefox"));
+        assert!(exact(&hit, "org.mozilla.firefox"));
+    }
+
+    #[test]
+    fn no_confirm_reaches_the_tools() {
+        assert_eq!(
+            assume_yes(words(&["sudo", "pacman", "-S", "htop"]))
+                .last()
+                .unwrap(),
+            "--noconfirm"
+        );
+        assert_eq!(
+            assume_yes(words(&["sudo", "snap", "install", "htop"])).len(),
+            4
+        );
+    }
+}

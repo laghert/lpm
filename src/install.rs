@@ -2,7 +2,7 @@
 
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
 
 /// Ile ostatnich wierszy wyjścia pokazujemy.
@@ -29,11 +29,18 @@ fn parse_remotes(out: &str) -> Vec<(String, bool)> {
 
 /// Identyfikator nie może udawać opcji ani zawierać niczego poza zwykłymi znakami.
 fn safe(s: &str) -> bool {
-    !s.is_empty() && !s.starts_with('-') && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
 }
 
 /// Argumenty `flatpak`. Instalacja użytkownika, jeśli ma to repozytorium, inaczej systemowa.
-pub fn flatpak_args(remotes: &[(String, bool)], remote: &str, id: &str) -> Result<Vec<String>, String> {
+pub fn flatpak_args(
+    remotes: &[(String, bool)],
+    remote: &str,
+    id: &str,
+) -> Result<Vec<String>, String> {
     if !safe(remote) || !safe(id) {
         return Err("podejrzana nazwa pakietu lub repozytorium".into());
     }
@@ -42,7 +49,9 @@ pub fn flatpak_args(remotes: &[(String, bool)], remote: &str, id: &str) -> Resul
         return Err(format!("nie ma repozytorium Flatpaka „{remote}”"));
     }
     let scope = if user { "--user" } else { "--system" };
-    Ok(["install", scope, "--noninteractive", remote, id].map(str::to_string).to_vec())
+    Ok(["install", scope, "--noninteractive", remote, id]
+        .map(str::to_string)
+        .to_vec())
 }
 
 /// Zainstalowane programy: identyfikator i to, czy są w instalacji użytkownika.
@@ -57,7 +66,10 @@ pub fn installed() -> Vec<(String, bool)> {
 
 fn parse_installed(out: &str) -> Vec<(String, bool)> {
     out.lines()
-        .filter_map(|line| line.split_once('\t').map(|(id, place)| (id.to_string(), place == "user")))
+        .filter_map(|line| {
+            line.split_once('\t')
+                .map(|(id, place)| (id.to_string(), place == "user"))
+        })
         .collect()
 }
 
@@ -69,7 +81,9 @@ pub fn uninstall_args(installed: &[(String, bool)], id: &str) -> Result<Vec<Stri
         return Err(format!("{id} nie jest zainstalowany"));
     };
     let scope = if *user { "--user" } else { "--system" };
-    Ok(["uninstall", scope, "--noninteractive", id].map(str::to_string).to_vec())
+    Ok(["uninstall", scope, "--noninteractive", id]
+        .map(str::to_string)
+        .to_vec())
 }
 
 /// Działający program i to, co dotąd wypisał.
@@ -107,7 +121,12 @@ impl Running {
         if let Some(err) = child.stderr.take() {
             forward(err, tx);
         }
-        Ok(Running { child, rx, lines: Vec::new(), started: Instant::now() })
+        Ok(Running {
+            child,
+            rx,
+            lines: Vec::new(),
+            started: Instant::now(),
+        })
     }
 
     fn collect(&mut self, line: String) {
@@ -138,7 +157,11 @@ impl Running {
         Some(if status.success() {
             Ok(())
         } else {
-            Err(self.lines.last().cloned().unwrap_or_else(|| status.to_string()))
+            Err(self
+                .lines
+                .last()
+                .cloned()
+                .unwrap_or_else(|| status.to_string()))
         })
     }
 }
@@ -173,8 +196,14 @@ mod tests {
     #[test]
     fn user_remote_wins_then_system() {
         let remotes = parse_remotes("flathub\tsystem\nflathub\tuser\nbeta\tsystem\n");
-        assert_eq!(flatpak_args(&remotes, "flathub", "org.a.B").unwrap()[1], "--user");
-        assert_eq!(flatpak_args(&remotes, "beta", "org.a.B").unwrap()[1], "--system");
+        assert_eq!(
+            flatpak_args(&remotes, "flathub", "org.a.B").unwrap()[1],
+            "--user"
+        );
+        assert_eq!(
+            flatpak_args(&remotes, "beta", "org.a.B").unwrap()[1],
+            "--system"
+        );
         assert!(flatpak_args(&remotes, "nope", "org.a.B").is_err());
         assert!(flatpak_args(&remotes, "flathub", "--reinstall").is_err());
     }
@@ -190,6 +219,9 @@ mod tests {
     #[test]
     fn reports_success_and_last_error_line() {
         assert_eq!(finish(sh("echo ok")), Ok(()));
-        assert_eq!(finish(sh("echo start; echo błąd >&2; exit 3")), Err("błąd".to_string()));
+        assert_eq!(
+            finish(sh("echo start; echo błąd >&2; exit 3")),
+            Err("błąd".to_string())
+        );
     }
 }

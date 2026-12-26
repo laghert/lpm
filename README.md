@@ -19,5 +19,15 @@ cargo run --release -- htop      # od razu z zapytaniem
 cargo run --release -- --demo    # przykładowe dane, instalacje na niby
 ```
 
+Bez interfejsu:
+
+```bash
+lpm install vlc        # albo -i; dodaj --nc (--no-confirm), żeby nie pytał
+lpm remove vlc         # -r
+lpm update             # -u  (flatpaki i system)
+lpm refresh            # -ref
+lpm --ver
+```
+
 Klawisze: `↑↓` program, `←→` źródło, `Enter` instaluj, `Del` usuń, `Ctrl+U` aktualizuj wszystko,
 `Tab` widok, `Esc` wyjście.
