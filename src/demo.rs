@@ -124,12 +124,13 @@ impl Variant {
     }
 }
 
+#[derive(Clone)]
 pub struct Package {
     pub name: String,
     pub summary: String,
     pub variants: Vec<Variant>,
     pub installed: Option<Source>,
-    pub update: Option<&'static str>,
+    pub update: Option<String>,
     pub popularity: f32,
 }
 
@@ -349,7 +350,7 @@ pub fn catalog() -> Vec<Package> {
     ] {
         if let Some(pkg) = all.iter_mut().find(|p| p.name == name) {
             pkg.installed = Some(source);
-            pkg.update = update;
+            pkg.update = update.map(Into::into);
         }
     }
     all

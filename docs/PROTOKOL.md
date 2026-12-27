@@ -143,7 +143,7 @@ Odpowiedź:
   "description": "app 1.2.3\nPrzykładowy opis pakietu",
   "container": "amethyst-deb",
   "commands": [
-    "sh -c ... sh amethyst-deb quay.io/toolbx-images/debian-toolbox:13",
+    "sh -c ... sh amethyst-deb docker.io/library/debian:13",
     "distrobox enter --name amethyst-deb -- true",
     "distrobox enter --name amethyst-deb -- sh -c ... sh /home/user/.cache/lpm/staging/app.deb"
   ],

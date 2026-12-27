@@ -1,15 +1,12 @@
-//! Rysowanie interfejsu. Animacje liczą się z numeru klatki (ok. 30 na sekundę).
+//! Rysowanie interfejsu. Ruch jest tylko wtedy, gdy coś się dzieje (ok. 30 klatek na sekundę).
 
-use crate::app::{App, Job, Modal, Status, View};
-use crate::demo::Source;
+use crate::app::{Action, App, Job, Modal, Primary, Status, Target, View};
+use crate::demo::{Package, Source};
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint, Flex, Layout, Margin, Rect};
+use ratatui::layout::{Alignment, Constraint, Flex, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Block, BorderType, Clear, Padding, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
-    Wrap,
-};
+use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph, Wrap};
 
 type Rgb = (u8, u8, u8);
 
@@ -43,18 +40,6 @@ fn wave(x: f32) -> Color {
     let x = x.rem_euclid(1.0) * (WAVE.len() - 1) as f32;
     let i = (x as usize).min(WAVE.len() - 2);
     mix(WAVE[i], WAVE[i + 1], x - i as f32)
-}
-
-/// Napis, po którym płyną kolory.
-fn shimmer(text: &str, tick: u64) -> Vec<Span<'static>> {
-    let n = text.chars().count().max(1) as f32;
-    text.chars()
-        .enumerate()
-        .map(|(i, c)| {
-            let x = i as f32 / n * 0.6 - tick as f32 / 90.0;
-            Span::raw(c.to_string()).fg(wave(x)).bold()
-        })
-        .collect()
 }
 
 fn spinner(tick: u64) -> &'static str {
@@ -91,187 +76,6 @@ fn badge(source: Source, active: bool) -> Span<'static> {
     }
 }
 
-fn panel(title: &str) -> Block<'_> {
-    Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(LINE))
-        .title(Span::raw(format!(" {title} ")).fg(PINK).bold())
-        .padding(Padding::horizontal(1))
-}
-
-/// Puszcza płynące kolory po obramowaniu już narysowanej ramki.
-fn glow(frame: &mut Frame, area: Rect, tick: u64) {
-    let buffer = frame.buffer_mut();
-    let length = (area.width + area.height).max(1) as f32;
-    for y in area.top()..area.bottom() {
-        for x in area.left()..area.right() {
-            let edge = y == area.top()
-                || y + 1 == area.bottom()
-                || x == area.left()
-                || x + 1 == area.right();
-            if edge
-                && let Some(cell) = buffer.cell_mut((x, y))
-                && "─│╭╮╰╯".contains(cell.symbol())
-            {
-                let at = ((x - area.left()) + (y - area.top())) as f32 / length;
-                cell.set_fg(wave(at - tick as f32 / 60.0));
-            }
-        }
-    }
-}
-
-pub fn draw(frame: &mut Frame, app: &App) {
-    let area = frame.area();
-    frame.render_widget(Block::new().style(Style::new().bg(BG).fg(FG)), area);
-    let [header, search, body, footer] = Layout::vertical([
-        Constraint::Length(3),
-        Constraint::Length(3),
-        Constraint::Min(8),
-        Constraint::Length(1),
-    ])
-    .areas(area);
-
-    draw_header(frame, app, header);
-    draw_search(frame, app, search);
-
-    if app.view == View::Search && app.live.is_some() && app.query.is_empty() {
-        draw_welcome(frame, app, body);
-    } else {
-        let [left, right] =
-            Layout::horizontal([Constraint::Percentage(54), Constraint::Percentage(46)])
-                .areas(body);
-        draw_list(frame, app, left);
-        draw_details(frame, app, right);
-    }
-    draw_footer(frame, app, footer);
-    draw_modal(frame, app);
-}
-
-fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
-    let [top, status, rule] = Layout::vertical([Constraint::Length(1); 3]).areas(area);
-    let mut spans = vec![Span::raw("  ◆ ").fg(wave(app.tick as f32 / 60.0))];
-    spans.extend(shimmer("lpm", app.tick));
-    spans.push(Span::raw("  laghert package manager   ").fg(DIM));
-    let remembered = app
-        .live
-        .as_ref()
-        .map_or(0, |l| l.have.iter().filter(|i| i.explicit).count());
-    let mut tabs = vec![(View::Search, "Szukaj".to_string())];
-    tabs.push((
-        View::Installed,
-        if remembered > 0 {
-            format!("Zainstalowane ({remembered})")
-        } else {
-            "Zainstalowane".into()
-        },
-    ));
-    if app.live.is_none() {
-        let updates = app.packages.iter().filter(|p| p.update.is_some()).count();
-        tabs.push((
-            View::Updates,
-            if updates > 0 {
-                format!("Aktualizacje ({updates})")
-            } else {
-                "Aktualizacje".into()
-            },
-        ));
-    }
-    for (view, label) in tabs {
-        let span = Span::raw(format!(" {label} "));
-        spans.push(if view == app.view {
-            span.fg(BG).bg(PINK).bold()
-        } else {
-            span.fg(DIM)
-        });
-        spans.push(" ".into());
-    }
-    frame.render_widget(Line::from(spans), top);
-
-    match &app.live {
-        None => frame.render_widget(
-            Paragraph::new(Span::raw("TRYB DEMO  ").fg(AMBER).bold()).alignment(Alignment::Right),
-            status,
-        ),
-        Some(live) if !crate::term::debug() => {
-            let searching = live.status.iter().any(|(_, s)| *s == Status::Searching);
-            let mut line = vec![Span::raw("  ")];
-            if searching {
-                line.push(Span::raw(format!("{} szukam…", spinner(app.tick))).fg(PINK));
-            } else if crate::index::DOWNLOADING.load(std::sync::atomic::Ordering::Relaxed) {
-                line.push(Span::raw("pobieram listę pakietów…").fg(PINK));
-            } else if !live.errors.is_empty() {
-                line.push(Span::raw("nie wszystko udało się przeszukać").fg(AMBER));
-            }
-            frame.render_widget(Line::from(line), status);
-        }
-        Some(live) => {
-            let mut line = vec![Span::raw("  ")];
-            for (backend, state) in live.status {
-                let (mark, text, color) = match state {
-                    Status::Idle => ("○", String::new(), DIM),
-                    Status::Searching => (spinner(app.tick), String::new(), PINK),
-                    // liczba dolicza się od zera
-                    Status::Found(n) => {
-                        let shown =
-                            (n as f32 * eased(app.tick, app.results_at, 18)).round() as usize;
-                        ("●", format!(" {shown}"), GREEN)
-                    }
-                    Status::Failed => ("✗", String::new(), AMBER),
-                };
-                line.push(Span::raw(format!("{mark} ")).fg(color));
-                line.push(Span::raw(backend.label()).fg(DIM));
-                line.push(Span::raw(format!("{text}   ")).fg(color));
-            }
-            if crate::index::DOWNLOADING.load(std::sync::atomic::Ordering::Relaxed) {
-                line.push(Span::raw("pobieram listę pakietów…  ").fg(PINK));
-            }
-            line.extend(
-                live.errors
-                    .iter()
-                    .map(|e| Span::raw(format!("{e}  ")).fg(AMBER)),
-            );
-            frame.render_widget(Line::from(line), status);
-        }
-    }
-
-    // linia, po której płynie światło
-    let width = rule.width.max(1) as f32;
-    let light: Vec<Span> = (0..rule.width)
-        .map(|x| Span::raw("▁").fg(wave(x as f32 / width - app.tick as f32 / 75.0)))
-        .collect();
-    frame.render_widget(Line::from(light), rule);
-}
-
-fn draw_search(frame: &mut Frame, app: &App, area: Rect) {
-    let searching = app
-        .live
-        .as_ref()
-        .is_some_and(|l| l.status.iter().any(|(_, s)| *s == Status::Searching));
-    let prompt = if searching {
-        format!(" {} ", spinner(app.tick))
-    } else {
-        " ❯ ".to_string()
-    };
-    let cursor = if app.tick % 30 < 18 { "▏" } else { " " };
-    let mut spans = vec![
-        Span::raw(prompt).fg(PINK).bold(),
-        Span::raw(app.query.clone()).bold(),
-        Span::raw(cursor).fg(PINK),
-    ];
-    if app.query.is_empty() {
-        spans.push(Span::raw(" wpisz nazwę programu…").fg(DIM));
-    }
-    let title = if app.view == View::Search {
-        "szukaj"
-    } else {
-        "filtruj"
-    };
-    frame.render_widget(Paragraph::new(Line::from(spans)).block(panel(title)), area);
-    if searching {
-        glow(frame, area, app.tick);
-    }
-}
-
 const LOGO: [&str; 6] = [
     "██╗     ██████╗ ███╗   ███╗",
     "██║     ██╔══██╗████╗ ████║",
@@ -280,356 +84,6 @@ const LOGO: [&str; 6] = [
     "███████╗██║     ██║ ╚═╝ ██║",
     "╚══════╝╚═╝     ╚═╝     ╚═╝",
 ];
-
-/// Ekran przed pierwszym zapytaniem: logo odsłania się, potem płyną po nim kolory.
-fn draw_welcome(frame: &mut Frame, app: &App, area: Rect) {
-    let tick = app.tick;
-    let mut lines: Vec<Line> = Vec::new();
-    if area.height >= 18 && area.width >= 40 {
-        let width = LOGO[0].chars().count();
-        let reveal = (eased(tick, 0, 24) * (width + LOGO.len()) as f32) as usize;
-        for (row, text) in LOGO.iter().enumerate() {
-            let spans: Vec<Span> = text
-                .chars()
-                .enumerate()
-                .map(|(i, c)| {
-                    let shown = if i + row < reveal { c } else { ' ' };
-                    let x = (i + row * 2) as f32 / (width * 2) as f32 - tick as f32 / 120.0;
-                    Span::raw(shown.to_string()).fg(wave(x))
-                })
-                .collect();
-            lines.push(Line::from(spans).alignment(Alignment::Center));
-        }
-        lines.push(Line::from(""));
-    }
-    let tagline = if crate::term::debug() {
-        "system · flatpak · snap · ubuntu · pacman · aur"
-    } else {
-        "wszystkie programy w jednym miejscu"
-    };
-    lines.push(Line::from(tagline).fg(FG).alignment(Alignment::Center));
-    lines.push(
-        Line::from("zacznij pisać nazwę programu")
-            .fg(DIM)
-            .alignment(Alignment::Center),
-    );
-    lines.push(Line::from(""));
-    let commands = [
-        ("lpm install vlc", "instaluje"),
-        ("lpm run vlc    ", "uruchamia"),
-        ("lpm remove vlc ", "usuwa"),
-        ("lpm list       ", "pokazuje, co zainstalował"),
-        ("lpm update     ", "aktualizuje wszystko"),
-    ];
-    for (i, (command, what)) in commands.iter().enumerate() {
-        // wiersze pojawiają się jeden po drugim
-        if tick < 12 + i as u64 * 3 {
-            lines.push(Line::from(""));
-            continue;
-        }
-        lines.push(
-            Line::from(vec![
-                Span::raw(*command).fg(VIOLET).bold(),
-                Span::raw(format!("   {what:<26}")).fg(DIM),
-            ])
-            .alignment(Alignment::Center),
-        );
-    }
-    let height = (lines.len() as u16).min(area.height);
-    let [middle] = Layout::vertical([Constraint::Length(height)])
-        .flex(Flex::Center)
-        .areas(area);
-    frame.render_widget(Paragraph::new(lines), middle);
-}
-
-/// Nazwa z wyróżnionym fragmentem pasującym do zapytania.
-fn marked(name: &str, query: &str, width: usize) -> Vec<Span<'static>> {
-    let shown = format!("{name:<width$.width$} ");
-    let q = query.trim().to_ascii_lowercase();
-    match shown.to_ascii_lowercase().find(&q) {
-        Some(at) if !q.is_empty() => vec![
-            Span::raw(shown[..at].to_string()).bold(),
-            Span::raw(shown[at..at + q.len()].to_string())
-                .fg(PINK)
-                .bold()
-                .underlined(),
-            Span::raw(shown[at + q.len()..].to_string()).bold(),
-        ],
-        _ => vec![Span::raw(shown).bold()],
-    }
-}
-
-/// Migoczące paski w miejscu wyników, które dopiero przyjdą.
-fn skeleton(frame: &mut Frame, area: Rect, tick: u64) {
-    const WIDTHS: [usize; 7] = [18, 12, 22, 15, 9, 20, 14];
-    let lines: Vec<Line> = (0..area.height as usize)
-        .map(|row| {
-            let width = WIDTHS[row % WIDTHS.len()];
-            let cells = |count: usize, offset: usize| -> Vec<Span<'static>> {
-                (0..count)
-                    .map(|i| {
-                        let x = (i + offset + row) as f32 / 40.0 - tick as f32 / 25.0;
-                        let light = (x * std::f32::consts::TAU).sin() * 0.5 + 0.5;
-                        Span::raw("▄").fg(mix((38, 32, 62), (96, 76, 150), light))
-                    })
-                    .collect()
-            };
-            let mut spans = vec![Span::raw("  ")];
-            spans.extend(cells(width, 0));
-            spans.push(Span::raw(" ".repeat(30 - width)));
-            spans.extend(cells(6, 30));
-            Line::from(spans)
-        })
-        .collect();
-    frame.render_widget(Paragraph::new(lines), area);
-}
-
-fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
-    let title = match app.view {
-        View::Search => format!("wyniki: {}", app.results.len()),
-        View::Installed => format!("zainstalowane: {}", app.results.len()),
-        View::Updates => format!("aktualizacje: {}", app.results.len()),
-    };
-    let block = panel(&title);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    if app.results.is_empty() {
-        let waiting = app.view == View::Search
-            && app.live.as_ref().is_some_and(|l| {
-                app.query.trim().chars().count() >= crate::search::MIN_QUERY
-                    && l.status
-                        .iter()
-                        .any(|(_, s)| matches!(s, Status::Idle | Status::Searching))
-            });
-        if waiting {
-            skeleton(frame, inner, app.tick);
-            return;
-        }
-        let text = match app.view {
-            View::Search if app.live.is_some() && app.query.trim().chars().count() < 2 => {
-                "Wpisz co najmniej 2 znaki."
-            }
-            View::Search => "Nic nie znaleziono.",
-            View::Installed => "lpm jeszcze niczego tu nie zainstalował.",
-            View::Updates => "Wszystko aktualne ✓",
-        };
-        frame.render_widget(
-            Paragraph::new(text).fg(DIM).alignment(Alignment::Center),
-            inner,
-        );
-        return;
-    }
-
-    let height = inner.height.max(1) as usize;
-    // zaznaczenie zostaje widoczne
-    let first = app.selected.saturating_sub(height - 1);
-    let name_width = (inner.width as usize).saturating_sub(22).clamp(16, 30);
-    let age = app.tick.saturating_sub(app.results_at);
-    let visible = app.results.iter().enumerate().skip(first).take(height);
-    for (row, (position, &index)) in visible.enumerate() {
-        // kaskada: każdy kolejny wiersz wjeżdża odrobinę później
-        let Some(local) = age.checked_sub(row as u64 / 2) else {
-            break;
-        };
-        let slide = ((1.0 - eased(local, 0, 7)) * 8.0).round() as u16;
-        let p = &app.packages[index];
-        let selected = position == app.selected;
-        let mark = match (p.installed, p.update) {
-            (_, Some(_)) => Span::raw("↑ ").fg(AMBER),
-            (Some(_), _) => Span::raw("✓ ").fg(GREEN),
-            _ => Span::raw("  "),
-        };
-        let bar = if selected {
-            Span::raw("▌").fg(wave(app.tick as f32 / 45.0))
-        } else {
-            Span::raw(" ")
-        };
-        let mut spans = vec![bar, mark];
-        spans.extend(marked(&p.name, &app.query, name_width));
-        spans.extend(p.variants.iter().map(|v| badge(v.source, false)));
-        let mut line = Line::from(spans);
-        if selected {
-            // tło zaznaczenia delikatnie pulsuje
-            let pulse = (app.tick as f32 / 14.0).sin() * 0.5 + 0.5;
-            line = line.style(Style::new().bg(mix((48, 36, 84), (70, 46, 112), pulse)));
-        }
-        let at = Rect {
-            x: inner.x + slide.min(inner.width),
-            y: inner.y + row as u16,
-            width: inner.width.saturating_sub(slide),
-            height: 1,
-        }
-        .intersection(inner);
-        frame.render_widget(line, at);
-    }
-
-    if app.results.len() > height {
-        let mut scroll = ScrollbarState::new(app.results.len()).position(app.selected);
-        let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-            .begin_symbol(None)
-            .end_symbol(None)
-            .track_symbol(Some("│"))
-            .thumb_symbol("┃")
-            .track_style(Style::new().fg(LINE))
-            .thumb_style(Style::new().fg(PINK));
-        let track = area.inner(Margin {
-            vertical: 1,
-            horizontal: 0,
-        });
-        frame.render_stateful_widget(bar, track, &mut scroll);
-    }
-}
-
-fn draw_details(frame: &mut Frame, app: &App, area: Rect) {
-    let Some(p) = app.current() else {
-        frame.render_widget(panel("szczegóły"), area);
-        return;
-    };
-    let v = &p.variants[app.source];
-    let installed = p.installed == Some(v.source);
-    let mut lines = vec![
-        Line::from(""),
-        Line::from(shimmer(&p.name, app.tick)),
-        Line::from(p.summary.clone()).fg(DIM),
-        Line::from(""),
-    ];
-    let mut sources = Vec::new();
-    for (i, variant) in p.variants.iter().enumerate() {
-        sources.push(badge(variant.source, i == app.source));
-        sources.push(" ".into());
-    }
-    let debug = crate::term::debug();
-    lines.push(Line::from(sources));
-    if debug {
-        lines.push(Line::from(v.source.description()).fg(source_color(v.source)));
-    }
-    lines.push(Line::from(""));
-    let size = match v.size_mb {
-        0 => "—".to_string(),
-        mb if mb >= 1000 => format!("{:.1} GB", mb as f32 / 1000.0),
-        mb => format!("{mb} MB"),
-    };
-    let version = if v.version.is_empty() {
-        "—".to_string()
-    } else {
-        v.version.clone()
-    };
-    let mut rows = vec![("wersja", version), ("rozmiar", size)];
-    if debug {
-        rows.insert(0, ("pakiet", v.id.clone()));
-    }
-    for (key, value) in rows {
-        lines.push(Line::from(vec![
-            Span::raw(format!("{key:<9}")).fg(DIM),
-            Span::raw(value),
-        ]));
-    }
-    if installed {
-        let status = match p.update {
-            Some(new) => Span::raw(format!("↑ dostępna {new}")).fg(AMBER),
-            None => Span::raw("✓ zainstalowany").fg(GREEN),
-        };
-        lines.push(Line::from(vec![Span::raw("stan     ").fg(DIM), status]));
-    }
-    lines.push(Line::from(""));
-    if installed && app.live.is_some() {
-        lines.push(Line::from(vec![
-            Span::raw(" Enter ").fg(BG).bg(GREEN).bold(),
-            Span::raw(" uruchom    ").fg(DIM),
-            Span::raw(" Del ").fg(BG).bg(AMBER).bold(),
-            Span::raw(" usuń").fg(DIM),
-        ]));
-        if debug {
-            lines.push(Line::from(""));
-            lines.push(Line::from(format!("$ lpm run {}", p.name)).fg(VIOLET));
-        }
-    } else if !debug {
-        lines.push(Line::from(vec![
-            Span::raw(" Enter ").fg(BG).bg(PINK).bold(),
-            Span::raw(if installed { " aktualizuj" } else { " zainstaluj" }).fg(DIM),
-        ]));
-    } else {
-        lines.push(Line::from("polecenie").fg(DIM));
-        let commands = if installed && p.update.is_none() {
-            v.source.remove_commands(&v.id)
-        } else {
-            v.source.install_commands(v)
-        };
-        lines.extend(
-            commands
-                .into_iter()
-                .map(|c| Line::from(format!("$ {c}")).fg(VIOLET)),
-        );
-    }
-    frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .block(panel("szczegóły")),
-        area,
-    );
-}
-
-fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
-    let installed = app.current().is_some_and(|p| {
-        p.variants
-            .get(app.source)
-            .is_some_and(|v| p.installed == Some(v.source))
-    });
-    let enter = if app.live.is_some() && installed {
-        "uruchom"
-    } else {
-        "instaluj"
-    };
-    let mut keys = vec![
-        ("↑↓", "wybór"),
-        ("←→", "źródło"),
-        ("Enter", enter),
-        ("Del", "usuń"),
-        ("Tab", "widok"),
-    ];
-    if app.live.is_none() {
-        keys.push(("Ctrl+U", "aktualizuj"));
-    }
-    keys.push(("Esc", "wyjdź"));
-    let mut spans = vec![Span::raw(" ")];
-    for (key, label) in keys {
-        spans.push(Span::raw(format!(" {key} ")).fg(FG).bg(CHIP).bold());
-        spans.push(Span::raw(format!(" {label}  ")).fg(DIM));
-    }
-    frame.render_widget(Line::from(spans), area);
-}
-
-/// Okienko rosnące od środka; `None`, póki jest za małe na treść.
-fn popup(
-    frame: &mut Frame,
-    app: &App,
-    height: u16,
-    title: &str,
-    accent: Option<Color>,
-) -> Option<Rect> {
-    let screen = frame.area();
-    let grow = eased(app.tick, app.modal_at, 7);
-    let full_width = screen.width.saturating_sub(8).min(84);
-    let width = ((full_width as f32 * (0.4 + 0.6 * grow)) as u16).max(4);
-    let height = ((height.min(screen.height) as f32 * grow) as u16).max(2);
-    let [row] = Layout::vertical([Constraint::Length(height)])
-        .flex(Flex::Center)
-        .areas(screen);
-    let [area] = Layout::horizontal([Constraint::Length(width)])
-        .flex(Flex::Center)
-        .areas(row);
-    frame.render_widget(Clear, area);
-    let block = panel(title)
-        .border_style(Style::new().fg(accent.unwrap_or(PINK)))
-        .style(Style::new().bg(BG).fg(FG));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if accent.is_none() {
-        glow(frame, area, app.tick);
-    }
-    (grow > 0.85).then_some(inner)
-}
 
 /// Pasek postępu z dokładnością do ósmych części znaku.
 fn bar(width: u16, part: f32) -> Line<'static> {
@@ -677,167 +131,704 @@ fn comet(width: u16, tick: u64) -> Line<'static> {
     Line::from(spans)
 }
 
-fn confirm_lines<'a>(app: &App, job: &Job) -> Vec<Line<'a>> {
-    let mut lines = vec![Line::from(job.title.clone()).bold(), Line::from("")];
-    if crate::term::debug() {
-        lines.extend(
-            job.commands
-                .iter()
-                .map(|c| Line::from(format!("$ {c}")).fg(VIOLET)),
-        );
+/// Przycina z wielokropkiem i dopełnia spacjami do `width`.
+fn fit(text: &str, width: usize) -> String {
+    let mut out: String = text.chars().take(width).collect();
+    if text.chars().count() > width && width > 0 {
+        out.pop();
+        out.push('…');
     }
-    if let Some(also) = &job.also {
-        lines.push(Line::from(format!("⚠ {also}")).fg(AMBER));
-    }
-    let demo_has = |s: Source| app.live.is_none() && job.changes.iter().any(|c| c.source == s);
-    let warning = job.warning.or_else(|| {
-        if demo_has(Source::Aur) {
-            Some("AUR: sprawdź PKGBUILD przed instalacją.")
-        } else if demo_has(Source::Windows) {
-            Some("Potrzebny instalator .exe. W demo udajemy, że leży w Pobranych.")
-        } else {
-            None
-        }
-    });
-    if let Some(warning) = warning {
-        lines.push(Line::from(""));
-        lines.push(Line::from(format!("⚠ {warning}")).fg(AMBER));
-    }
-    lines.push(Line::from(""));
-    let hint = if job.real.is_some() || job.steps.is_some() {
-        "Enter: wykonaj    Esc: anuluj"
-    } else {
-        "Enter: wykonaj (na niby)    Esc: anuluj"
-    };
-    lines.push(Line::from(hint).fg(DIM));
-    lines
+    format!("{out:<width$}")
 }
 
-fn draw_modal(frame: &mut Frame, app: &App) {
-    match &app.modal {
-        // interfejs zaraz się schowa i odda terminal
-        Modal::None | Modal::Terminal(_) | Modal::Launch(_) => {}
-        Modal::Confirm(job) => {
-            let lines = confirm_lines(app, job);
-            // długie polecenia się zawijają, stąd zapas
-            let height = (lines.len() + job.commands.len() + 3) as u16;
-            if let Some(inner) = popup(frame, app, height, "potwierdź", None) {
-                frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
-            }
+fn rule(width: u16) -> Line<'static> {
+    Line::from("─".repeat(width as usize)).fg(LINE)
+}
+
+pub fn draw(frame: &mut Frame, app: &App) {
+    let area = frame.area();
+    app.hits.borrow_mut().clear();
+    frame.render_widget(Block::new().style(Style::new().bg(BG).fg(FG)), area);
+    let welcome = app.live.is_some() && app.view == View::Search && app.query.is_empty();
+    let details = if welcome || area.height < 14 { 0 } else { 5 };
+    let queue = u16::from(app.busy() || app.flash.is_some() || !app.marked.is_empty());
+    let [header, search, line, body, info, jobs, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(details),
+        Constraint::Length(queue),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
+    draw_header(frame, app, header);
+    draw_search(frame, app, search);
+    frame.render_widget(rule(line.width), line);
+    if welcome {
+        draw_welcome(frame, app, body);
+    } else {
+        draw_list(frame, app, body);
+        draw_details(frame, app, info);
+    }
+    if queue == 1 {
+        draw_jobs(frame, app, jobs);
+    }
+    draw_footer(frame, app, footer);
+    draw_modal(frame, app);
+}
+
+/// Stan źródeł po prawej stronie nagłówka.
+fn sources_state(app: &App, room: usize) -> Line<'static> {
+    let Some(live) = &app.live else {
+        return Line::from("TRYB DEMO ").fg(AMBER).bold();
+    };
+    let downloading = crate::index::DOWNLOADING.load(std::sync::atomic::Ordering::Relaxed);
+    let searching = live.status.iter().any(|(_, s)| *s == Status::Searching);
+    let mut spans = Vec::new();
+    for (backend, state) in live.status {
+        let (mark, color) = match state {
+            Status::Idle => continue,
+            Status::Searching => (spinner(app.tick), PINK),
+            Status::Found(0) => continue,
+            Status::Found(_) => ("●", GREEN),
+            Status::Failed => ("✗", AMBER),
+        };
+        spans.push(Span::raw(format!("{mark} ")).fg(color));
+        spans.push(Span::raw(format!("{}  ", backend.label())).fg(DIM));
+    }
+    let chips = Line::from(spans);
+    if downloading {
+        Line::from(format!("{} pobieram listę pakietów ", spinner(app.tick))).fg(PINK)
+    } else if chips.width() <= room {
+        chips
+    } else if searching {
+        Line::from(format!("{} szukam ", spinner(app.tick))).fg(PINK)
+    } else {
+        Line::default()
+    }
+}
+
+fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
+    let mut spans = vec![Span::raw(" lpm ").fg(BG).bg(PINK).bold(), Span::raw("  ")];
+    let narrow = area.width < 60;
+    let tabs = [
+        (View::Search, "Szukaj", 0),
+        (
+            View::Installed,
+            if narrow { "Moje" } else { "Zainstalowane" },
+            app.installed_count(),
+        ),
+        (
+            View::Updates,
+            if narrow { "Nowe" } else { "Aktualizacje" },
+            app.update_count(),
+        ),
+    ];
+    let mut x = area.x + 7;
+    for (view, label, count) in tabs {
+        let label = match count {
+            0 => format!(" {label} "),
+            n => format!(" {label} {n} "),
+        };
+        let width = label.chars().count() as u16;
+        app.hits
+            .borrow_mut()
+            .push((Rect::new(x, area.y, width, 1), Target::Tab(view)));
+        x += width + 1;
+        let span = Span::raw(label);
+        spans.push(if view == app.view {
+            span.fg(PINK).bg(CHIP).bold()
+        } else {
+            span.fg(DIM)
+        });
+        spans.push(" ".into());
+    }
+    let left = Line::from(spans);
+    let room = (area.width as usize).saturating_sub(left.width() + 1);
+    let right = sources_state(app, room);
+    if right.width() <= room {
+        frame.render_widget(right.alignment(Alignment::Right), area);
+    }
+    let area = Rect {
+        width: area.width.min(left.width() as u16),
+        ..area
+    };
+    frame.render_widget(left, area);
+}
+
+fn draw_search(frame: &mut Frame, app: &App, area: Rect) {
+    let color = if app.list_focus { DIM } else { PINK };
+    let mut spans = vec![
+        Span::raw(" ❯ ").fg(color).bold(),
+        Span::raw(app.query.clone()).bold(),
+    ];
+    if !app.list_focus {
+        spans.push(Span::raw("▏").fg(PINK));
+    }
+    if app.query.is_empty() {
+        spans.push(
+            Span::raw(if app.view == View::Search {
+                " wpisz nazwę programu…"
+            } else {
+                " wpisz, aby filtrować…"
+            })
+            .fg(DIM),
+        );
+    }
+    frame.render_widget(Line::from(spans), area);
+}
+
+/// Ekran przed pierwszym zapytaniem: logo odsłania się raz i stoi.
+fn draw_welcome(frame: &mut Frame, app: &App, area: Rect) {
+    let mut lines: Vec<Line> = Vec::new();
+    if area.height >= 14 && area.width >= 40 {
+        let width = LOGO[0].chars().count();
+        let reveal = (eased(app.tick, 0, 24) * (width + LOGO.len()) as f32) as usize;
+        for (row, text) in LOGO.iter().enumerate() {
+            let spans: Vec<Span> = text
+                .chars()
+                .enumerate()
+                .map(|(i, c)| {
+                    let shown = if i + row < reveal { c } else { ' ' };
+                    let x = (i + row * 2) as f32 / (width * 2) as f32;
+                    Span::raw(shown.to_string()).fg(wave(x))
+                })
+                .collect();
+            lines.push(Line::from(spans));
         }
-        Modal::Running(job) => {
-            let Some(inner) = popup(frame, app, 8, "pracuję (symulacja)", None) else {
-                return;
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from("wszystkie programy w jednym miejscu"));
+    lines.push(Line::from("zacznij pisać nazwę programu").fg(DIM));
+    lines.push(Line::from(""));
+    lines.push(Line::from("Tab: zainstalowane i aktualizacje   ?: pomoc").fg(DIM));
+    let height = (lines.len() as u16).min(area.height);
+    let [middle] = Layout::vertical([Constraint::Length(height)])
+        .flex(Flex::Center)
+        .areas(area);
+    frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), middle);
+}
+
+/// Nazwa z wyróżnionym fragmentem pasującym do zapytania.
+fn marked_name(name: &str, query: &str, width: usize) -> Vec<Span<'static>> {
+    let shown = fit(name, width);
+    let q = query.trim().to_ascii_lowercase();
+    match shown.to_ascii_lowercase().find(&q) {
+        Some(at) if !q.is_empty() => vec![
+            Span::raw(shown[..at].to_string()).bold(),
+            Span::raw(shown[at..at + q.len()].to_string())
+                .fg(PINK)
+                .bold(),
+            Span::raw(shown[at + q.len()..].to_string()).bold(),
+        ],
+        _ => vec![Span::raw(shown).bold()],
+    }
+}
+
+fn version_text(p: &Package, index: usize) -> (String, Color) {
+    let v = &p.variants[index];
+    match &p.update {
+        Some(new) if p.installed == Some(v.source) => {
+            let text = match (v.version.is_empty(), new.is_empty()) {
+                (false, false) => format!("{} → {new}", v.version),
+                _ => "nowsza wersja".into(),
             };
-            let [title, progress, command] = Layout::vertical([
-                Constraint::Length(2),
-                Constraint::Length(1),
-                Constraint::Min(1),
-            ])
-            .areas(inner);
-            frame.render_widget(
-                Line::from(vec![
-                    Span::raw(format!("{} ", spinner(app.tick))).fg(PINK),
-                    job.title.clone().bold(),
-                    Span::raw(format!("  {}%", job.progress)).fg(DIM),
-                ]),
-                title,
-            );
-            frame.render_widget(bar(progress.width, job.progress as f32 / 100.0), progress);
-            let step = (job.progress as usize * job.commands.len() / 101)
-                .min(job.commands.len().saturating_sub(1));
-            if let Some(line) = job.commands.get(step).filter(|_| crate::term::debug()) {
-                frame.render_widget(
-                    Paragraph::new(format!("\n$ {line}"))
-                        .fg(DIM)
-                        .wrap(Wrap { trim: false }),
-                    command,
-                );
-            }
+            (text, AMBER)
         }
-        Modal::Installing(job, running) => {
-            let Some(inner) = popup(frame, app, 12, "pracuję", None) else {
-                return;
+        _ => (v.version.clone(), DIM),
+    }
+}
+
+/// Szerokości kolumn: nazwa, opis, źródło, wersja. Węższe okno traci najpierw opis.
+fn columns(width: u16) -> (usize, usize, usize, usize) {
+    let room = (width as usize).saturating_sub(4);
+    let source = if room >= 40 { 11 } else { 0 };
+    let version = if room >= 66 { 17 } else { 0 };
+    let name = (room.saturating_sub(source + version)).min(if room >= 86 { 26 } else { 30 });
+    let rest = room.saturating_sub(name + source + version);
+    let summary = if rest >= 18 { rest } else { 0 };
+    (name, summary, source, version)
+}
+
+fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
+    let [head, inner] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
+    let (name_w, summary_w, source_w, version_w) = columns(area.width);
+    let stale = app.live.as_ref().is_some_and(|l| l.stale);
+    app.page.set(inner.height.max(1) as usize);
+
+    if app.results.is_empty() {
+        let searching = app.view == View::Search
+            && app.live.as_ref().is_some_and(|l| {
+                app.query.trim().chars().count() >= crate::search::MIN_QUERY
+                    && l.status
+                        .iter()
+                        .any(|(_, s)| matches!(s, Status::Idle | Status::Searching))
+            });
+        let text = if searching {
+            format!("{} szukam…", spinner(app.tick))
+        } else {
+            match app.view {
+                View::Search if app.live.is_some() && app.query.trim().chars().count() < 2 => {
+                    "Wpisz co najmniej 2 znaki.".into()
+                }
+                View::Search => "Nic nie znaleziono.".into(),
+                View::Installed if app.query.is_empty() => "Nic nie jest zainstalowane.".into(),
+                View::Installed => "Nic takiego nie jest zainstalowane.".into(),
+                View::Updates if app.checking_updates() => {
+                    format!("{} sprawdzam aktualizacje…", spinner(app.tick))
+                }
+                View::Updates if app.live.is_some() => {
+                    "Flatpaki są aktualne. Ctrl+U sprawdza system i resztę.".into()
+                }
+                View::Updates => "Wszystko aktualne ✓".into(),
+            }
+        };
+        frame.render_widget(
+            Paragraph::new(text)
+                .fg(DIM)
+                .alignment(Alignment::Center)
+                .wrap(Wrap { trim: true }),
+            inner,
+        );
+        return;
+    }
+
+    let mut labels = format!("    {}", fit("NAZWA", name_w));
+    if summary_w > 0 {
+        labels.push_str(&fit("OPIS", summary_w));
+    }
+    if source_w > 0 {
+        labels.push_str(&fit("ŹRÓDŁO", source_w));
+    }
+    if version_w > 0 {
+        labels.push_str("WERSJA");
+    }
+    frame.render_widget(Line::from(labels).fg(DIM), head);
+
+    let height = inner.height.max(1) as usize;
+    // zaznaczenie zostaje widoczne
+    let first = app.selected.saturating_sub(height - 1);
+    let visible = app.results.iter().enumerate().skip(first).take(height);
+    for (row, (position, &index)) in visible.enumerate() {
+        let p = &app.packages[index];
+        let selected = position == app.selected;
+        let shown = if selected {
+            app.source
+        } else {
+            p.variants
+                .iter()
+                .position(|v| Some(v.source) == p.installed)
+                .unwrap_or(0)
+        };
+        let Some(variant) = p.variants.get(shown) else {
+            continue;
+        };
+        let mark = if app.is_marked(p) {
+            Span::raw("◉ ").fg(PINK)
+        } else if p.variants.iter().any(|v| app.queued(&p.name, v.source)) {
+            Span::raw(format!("{} ", spinner(app.tick))).fg(PINK)
+        } else {
+            match (p.installed, &p.update) {
+                (_, Some(_)) => Span::raw("↑ ").fg(AMBER),
+                (Some(_), _) => Span::raw("✓ ").fg(GREEN),
+                _ => Span::raw("  "),
+            }
+        };
+        let bar = if selected {
+            Span::raw(" ▌").fg(if app.list_focus { PINK } else { LINE })
+        } else {
+            Span::raw("  ")
+        };
+        let mut spans = vec![bar, mark];
+        spans.extend(marked_name(&p.name, &app.query, name_w.saturating_sub(1)));
+        spans.push(" ".into());
+        if summary_w > 0 {
+            spans.push(Span::raw(fit(&p.summary, summary_w - 2) + "  ").fg(DIM));
+        }
+        if source_w > 0 {
+            let more = match p.variants.len() {
+                1 => String::new(),
+                n => format!(" +{}", n - 1),
             };
-            let [head, progress, body, hint] = Layout::vertical([
-                Constraint::Length(3),
-                Constraint::Length(2),
-                Constraint::Min(1),
-                Constraint::Length(1),
-            ])
-            .areas(inner);
-            let secs = running.started.elapsed().as_secs();
-            frame.render_widget(
-                Paragraph::new(vec![
-                    Line::from(vec![
-                        Span::raw(format!("{} ", spinner(app.tick))).fg(PINK),
-                        job.title.clone().bold(),
-                    ]),
-                    Line::from(format!(
-                        "trwa {}:{:02}, duże programy pobierają się długo",
-                        secs / 60,
-                        secs % 60
-                    ))
-                    .fg(DIM),
-                ]),
-                head,
-            );
-            let part = running
+            let origin = crate::cli::origin(variant.source);
+            let text = fit(origin, source_w.saturating_sub(more.len() + 1));
+            let used = text.trim_end().chars().count() + more.len();
+            spans.push(Span::raw(text.trim_end().to_string()).fg(source_color(variant.source)));
+            spans.push(Span::raw(more).fg(DIM));
+            spans.push(Span::raw(" ".repeat(source_w.saturating_sub(used))));
+        }
+        if version_w > 0 {
+            let (text, color) = version_text(p, shown);
+            spans.push(Span::raw(fit(&text, version_w)).fg(color));
+        }
+        let mut line = Line::from(spans);
+        if selected {
+            line = line.style(Style::new().bg(CHIP));
+        }
+        if stale {
+            // poprzednie wyniki, przygaszone do czasu nowych
+            line = line.style(Style::new().dim());
+        }
+        let at = Rect::new(inner.x, inner.y + row as u16, inner.width, 1);
+        app.hits.borrow_mut().push((at, Target::Row(position)));
+        frame.render_widget(line, at);
+    }
+}
+
+/// Opis akcji pod `Enter`: ten sam w szczegółach i w stopce.
+fn enter_label(app: &App) -> Option<&'static str> {
+    if !app.marked.is_empty() {
+        return Some("instaluj zaznaczone");
+    }
+    Some(match app.primary()? {
+        Primary::Install => "instaluj",
+        Primary::Launch => "uruchom",
+        Primary::Update => "aktualizuj",
+        Primary::Busy | Primary::Elsewhere(_) => return None,
+    })
+}
+
+fn draw_details(frame: &mut Frame, app: &App, area: Rect) {
+    if area.height == 0 {
+        return;
+    }
+    let [line, inner] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+    frame.render_widget(rule(line.width), line);
+    let Some(p) = app.current() else { return };
+    let v = &p.variants[app.source];
+    let installed = p.installed == Some(v.source);
+
+    let mut spans = vec![Span::raw(format!("  {}  ", p.name)).fg(PINK).bold()];
+    let mut x = inner.x + Line::from(spans.clone()).width() as u16;
+    for (i, variant) in p.variants.iter().enumerate() {
+        let chip = badge(variant.source, i == app.source);
+        let width = chip.content.chars().count() as u16;
+        app.hits
+            .borrow_mut()
+            .push((Rect::new(x, inner.y, width, 1), Target::Chip(i)));
+        x += width + 1;
+        spans.push(chip);
+        spans.push(" ".into());
+    }
+    let mut facts = Vec::new();
+    let (version, color) = version_text(p, app.source);
+    if !version.is_empty() {
+        facts.push(Span::raw(format!("wersja {version}")).fg(color));
+    }
+    match v.size_mb {
+        0 => {}
+        mb if mb >= 1000 => facts.push(Span::raw(format!("{:.1} GB", mb as f32 / 1000.0))),
+        mb => facts.push(Span::raw(format!("{mb} MB"))),
+    }
+    if installed {
+        facts.push(Span::raw("✓ zainstalowany").fg(GREEN));
+    } else if app.queued(&p.name, v.source) {
+        let running = app
+            .active
+            .as_ref()
+            .and_then(|a| a.job.item.as_ref())
+            .is_some_and(|i| i.name == p.name);
+        let text = if running { "w trakcie" } else { "w kolejce" };
+        facts.push(Span::raw(text).fg(PINK));
+    } else if let Some(Err(why)) = app.live.as_ref().map(|l| l.env.usable(v.source)) {
+        facts.push(Span::raw(why.to_string()).fg(AMBER));
+    }
+    let mut second = vec![Span::raw("  ")];
+    for (i, fact) in facts.into_iter().enumerate() {
+        if i > 0 {
+            second.push(Span::raw("  ·  ").fg(DIM));
+        }
+        second.push(fact);
+    }
+    let summary = fit(&p.summary, (inner.width as usize).saturating_sub(4));
+    let mut lines = vec![
+        Line::from(spans),
+        Line::from(second),
+        Line::from(format!("  {summary}")).fg(DIM),
+    ];
+    if crate::term::debug() {
+        lines.push(
+            Line::from(format!("  {} · {}", v.id, v.source.description()))
+                .fg(source_color(v.source)),
+        );
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Pasek kolejki: co trwa, co czeka, co zaznaczone.
+fn draw_jobs(frame: &mut Frame, app: &App, area: Rect) {
+    let waiting = match app.queue.len() {
+        0 => String::new(),
+        n => format!("  · w kolejce: {n}"),
+    };
+    let line = if let Some(active) = &app.active {
+        let title = active.job.title();
+        let part = match &active.running {
+            Some(running) => running
                 .lines
                 .iter()
                 .rev()
                 .find_map(|l| crate::term::progress(l))
-                .and_then(|p| crate::term::fraction(&p));
-            match part {
-                Some(part) => frame.render_widget(bar(progress.width, part), progress),
-                None => frame.render_widget(comet(progress.width, app.tick), progress),
-            }
-            let lines: Vec<Line> = if crate::term::debug() {
-                running
-                    .lines
-                    .iter()
-                    .map(|l| Line::from(l.clone()).fg(VIOLET))
-                    .collect()
-            } else {
-                running
-                    .lines
-                    .iter()
-                    .rev()
-                    .find_map(|l| crate::term::progress(l))
-                    .map(|p| Line::from(format!("postęp: {p}")).fg(DIM))
-                    .into_iter()
-                    .collect()
-            };
-            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body);
-            frame.render_widget(Line::from("Esc: przerwij").fg(DIM), hint);
+                .and_then(|p| crate::term::fraction(&p)),
+            None => Some(active.percent as f32 / 100.0),
+        };
+        let mut spans = vec![
+            Span::raw(format!(" {} ", spinner(app.tick))).fg(PINK),
+            Span::raw(title).bold(),
+            Span::raw("  "),
+        ];
+        let used = Line::from(spans.clone()).width() + waiting.chars().count() + 14;
+        let width = (area.width as usize).saturating_sub(used).min(30) as u16;
+        if width >= 6 {
+            spans.extend(match part {
+                Some(part) => bar(width, part).spans,
+                None => comet(width, app.tick).spans,
+            });
         }
-        Modal::Done(text) => {
-            let ok = ["Gotowe", "Uruchomiono"]
+        let elapsed = match (&active.running, part) {
+            (_, Some(part)) => format!(" {:>3}%", (part * 100.0) as u16),
+            (Some(running), None) => {
+                let s = running.started.elapsed().as_secs();
+                format!(" {}:{:02}", s / 60, s % 60)
+            }
+            (None, None) => String::new(),
+        };
+        spans.push(Span::raw(elapsed + &waiting).fg(DIM));
+        Line::from(spans)
+    } else if !app.queue.is_empty() {
+        Line::from(format!(" czeka na terminal{waiting}")).fg(AMBER)
+    } else if !app.marked.is_empty() {
+        let names: Vec<&str> = app.marked.iter().map(|m| m.name.as_str()).collect();
+        Line::from(format!(
+            " ◉ zaznaczone {}: {}",
+            names.len(),
+            names.join(", ")
+        ))
+        .fg(PINK)
+    } else if let Some((text, _)) = &app.flash {
+        if text.starts_with("Przerwano") {
+            Line::from(format!(" ✕ {text}")).fg(AMBER)
+        } else {
+            Line::from(format!(" ✓ {text}")).fg(GREEN)
+        }
+    } else {
+        Line::default()
+    };
+    frame.render_widget(line.style(Style::new().bg(CHIP)), area);
+}
+
+fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
+    let mut keys: Vec<(&str, &str)> = Vec::new();
+    if let Some(label) = enter_label(app) {
+        keys.push(("Enter", label));
+    }
+    let installed = if app.marked.is_empty() {
+        app.current().is_some_and(|p| p.installed.is_some())
+    } else {
+        app.marked.iter().any(|m| m.installed)
+    };
+    if installed {
+        keys.push(("Del", "usuń"));
+    }
+    if app.list_focus {
+        if app.current().is_some_and(|p| p.update.is_some()) {
+            keys.push(("u", "aktualizuj"));
+        }
+        keys.push(("Spacja", "zaznacz"));
+        keys.push(("/", "pisz"));
+    } else if !app.results.is_empty() {
+        keys.push(("↓", "lista"));
+    }
+    if app.current().is_some_and(|p| p.variants.len() > 1) {
+        keys.push(("←→", "źródło"));
+    }
+    if app.view == View::Updates {
+        keys.push(("Ctrl+U", "wszystko"));
+    }
+    if app.active.is_some() {
+        keys.push((if app.list_focus { "x" } else { "Ctrl+X" }, "przerwij"));
+    }
+    keys.push(("Tab", "widok"));
+    let mut spans = vec![Span::raw(" ")];
+    // miejsce na „?” jest zarezerwowane
+    let mut used = 1 + "?pomoc".len() + 5;
+    for (key, label) in keys {
+        let width = key.chars().count() + label.chars().count() + 5;
+        // ucięty skrót myli bardziej niż brakujący
+        if used + width > area.width as usize {
+            continue;
+        }
+        used += width;
+        spans.push(Span::raw(format!(" {key} ")).fg(FG).bg(CHIP).bold());
+        spans.push(Span::raw(format!(" {label}  ")).fg(DIM));
+    }
+    spans.push(Span::raw(" ? ").fg(FG).bg(CHIP).bold());
+    spans.push(Span::raw(" pomoc").fg(DIM));
+    frame.render_widget(Line::from(spans), area);
+}
+
+/// Okienko na środku, wysokie na tyle, ile trzeba.
+fn popup(frame: &mut Frame, title: &str, accent: Color, mut lines: Vec<Line>) {
+    let screen = frame.area();
+    let width = screen.width.saturating_sub(6).clamp(10.min(screen.width), 76);
+    let text_width = width.saturating_sub(4).max(1) as usize;
+    let height: usize = lines
+        .iter()
+        .map(|l| l.width().max(1).div_ceil(text_width))
+        .sum();
+    let height = (height as u16 + 2).min(screen.height);
+    // ostatni wiersz to klawisze: ma być widać nawet w maleńkim oknie
+    let hint = lines.pop().unwrap_or_default();
+    let [row] = Layout::vertical([Constraint::Length(height)])
+        .flex(Flex::Center)
+        .areas(screen);
+    let [area] = Layout::horizontal([Constraint::Length(width)])
+        .flex(Flex::Center)
+        .areas(row);
+    frame.render_widget(Clear, area);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(accent))
+        .title(Span::raw(format!(" {title} ")).fg(accent).bold())
+        .padding(Padding::horizontal(1))
+        .style(Style::new().bg(BG).fg(FG));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let [body, last] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body);
+    frame.render_widget(hint, last);
+}
+
+fn draw_confirm(frame: &mut Frame, jobs: &[Job], commands: bool) {
+    let width = frame.area().width.saturating_sub(10).min(72) as usize;
+    let name_w = (width / 3).clamp(8, 24);
+    let mut lines = Vec::new();
+    for job in jobs {
+        let Some(item) = &job.item else {
+            lines.push(Line::from("System, aplikacje i kontenery, jak lpm update.").bold());
+            lines.push(Line::from("Zajmie terminal i może poprosić o hasło.").fg(DIM));
+            continue;
+        };
+        let v = &item.variant;
+        let version = match &item.new_version {
+            Some(new) if job.action == Action::Update && !new.is_empty() => {
+                format!("{} → {new}", v.version)
+            }
+            _ => v.version.clone(),
+        };
+        lines.push(Line::from(vec![
+            Span::raw(fit(&item.name, name_w) + " ").bold(),
+            Span::raw(fit(crate::cli::origin(v.source), 9)).fg(source_color(v.source)),
+            Span::raw(format!(" {}  ", fit(&version, 17))).fg(DIM),
+            Span::raw(job.size.clone().unwrap_or_default()),
+        ]));
+        if let Some(warning) = job.warning {
+            lines.push(Line::from(format!("  ⚠ {warning}")).fg(AMBER));
+        }
+        if let Some(also) = &job.also {
+            lines.push(Line::from(format!("  ⚠ {also}")).fg(AMBER));
+        }
+    }
+    if commands {
+        lines.push(Line::from(""));
+        lines.extend(
+            jobs.iter()
+                .flat_map(|j| &j.commands)
+                .map(|c| Line::from(format!("$ {c}")).fg(VIOLET)),
+        );
+    }
+    lines.push(Line::from(""));
+    let action = jobs.first().map_or(Action::Install, |j| j.action);
+    let (title, verb, color) = match action {
+        Action::Install => ("instalować?", "instaluj", PINK),
+        Action::Remove => ("usunąć?", "usuń", AMBER),
+        Action::Update => ("zaktualizować?", "aktualizuj", PINK),
+    };
+    lines.push(Line::from(vec![
+        Span::raw(" Enter ").fg(BG).bg(color).bold(),
+        Span::raw(format!(" {verb}   ")),
+        Span::raw("p polecenia   Esc anuluj").fg(DIM),
+    ]));
+    popup(frame, title, color, lines);
+}
+
+const HELP: [(&str, &str); 11] = [
+    ("pisanie", "szukaj albo filtruj"),
+    ("↑ ↓ PgUp PgDn", "wybór na liście (także kółkiem i kliknięciem)"),
+    ("← →", "źródło programu"),
+    ("Enter", "instaluj, uruchom albo aktualizuj"),
+    ("Del", "usuń"),
+    ("Spacja", "zaznacz kilka naraz (na liście)"),
+    ("u", "aktualizuj wybrany (na liście)"),
+    ("Ctrl+U", "aktualizuj wszystko"),
+    ("x, Ctrl+X", "przerwij bieżące zadanie"),
+    ("Tab, Shift+Tab", "szukaj, zainstalowane, aktualizacje"),
+    ("Esc", "cofnij o krok, na końcu wyjście"),
+];
+
+fn draw_modal(frame: &mut Frame, app: &App) {
+    let hint = |text: &'static str| Line::from(text).fg(DIM);
+    match &app.modal {
+        Modal::None => {}
+        Modal::Confirm { jobs, commands } => draw_confirm(frame, jobs, *commands),
+        Modal::Help => {
+            let mut lines: Vec<Line> = HELP
                 .iter()
-                .any(|s| text.starts_with(s));
-            let color = if ok { GREEN } else { AMBER };
-            let Some(inner) = popup(frame, app, 9, "lpm", Some(color)) else {
-                return;
-            };
-            // znaczek „wyskakuje”: kropka, kółko, ptaszek
-            let age = app.tick.saturating_sub(app.modal_at);
-            let mark = match (ok, age) {
-                (_, 0..=8) => "·",
-                (_, 9..=11) => "●",
-                (true, _) => "✓",
-                (false, _) => "!",
-            };
-            frame.render_widget(
-                Paragraph::new(vec![
-                    Line::from(Span::raw(mark).fg(color).bold()),
+                .map(|(key, what)| {
+                    Line::from(vec![
+                        Span::raw(fit(key, 16)).bold(),
+                        Span::raw(*what).fg(DIM),
+                    ])
+                })
+                .collect();
+            lines.push(Line::from(""));
+            lines.push(hint("dowolny klawisz zamyka"));
+            popup(frame, "pomoc", PINK, lines);
+        }
+        Modal::Notice { ok, text } => {
+            let color = if *ok { GREEN } else { AMBER };
+            let mut lines: Vec<Line> = text.lines().map(|l| Line::from(l.to_string())).collect();
+            lines.push(Line::from(""));
+            lines.push(hint("Enter: dalej"));
+            popup(frame, "lpm", color, lines);
+        }
+        Modal::Cancel(title) => {
+            popup(
+                frame,
+                "przerwać?",
+                AMBER,
+                vec![
+                    Line::from(title.clone()).bold(),
                     Line::from(""),
-                    Line::from(text.clone()),
+                    hint("Enter: przerwij    Esc: niech trwa"),
+                ],
+            );
+        }
+        Modal::Quit => popup(
+            frame,
+            "wyjść?",
+            AMBER,
+            vec![
+                Line::from("Coś jeszcze działa albo czeka w kolejce. Wyjście to przerwie."),
+                Line::from(""),
+                hint("Enter: wyjdź    Esc: zostań"),
+            ],
+        ),
+        Modal::Terminal => {
+            let title = app.queue.front().map(Job::title).unwrap_or_default();
+            popup(
+                frame,
+                "teraz terminal",
+                PINK,
+                vec![
+                    Line::from(title).bold(),
+                    Line::from("lpm odda ekran, żeby można było wpisać hasło.").fg(DIM),
                     Line::from(""),
-                    Line::from("Enter: dalej").fg(DIM),
-                ])
-                .alignment(Alignment::Center)
-                .wrap(Wrap { trim: false }),
-                inner,
+                    hint("Enter: dalej    Esc: pomiń to zadanie"),
+                ],
             );
         }
     }
@@ -846,23 +837,85 @@ fn draw_modal(frame: &mut Frame, app: &App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::KeyCode;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
-    /// Każda klatka animacji musi się narysować, także w maleńkim terminalu.
+    fn screen(app: &App, w: u16, h: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| draw(f, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        buffer
+            .content()
+            .chunks(w as usize)
+            .map(|row| row.iter().map(|c| c.symbol()).collect::<String>() + "\n")
+            .collect()
+    }
+
+    /// Każda klatka musi się narysować, także w maleńkim terminalu.
     #[test]
     fn every_frame_draws_in_any_size() {
-        for (w, h) in [(20, 6), (40, 12), (120, 32)] {
-            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
-            let mut app = App::new("steam");
-            for frame in 0..90 {
-                if frame == 30 || frame == 45 {
-                    app.key(crossterm::event::KeyCode::Enter.into());
+        for (w, h) in [(1, 1), (20, 6), (40, 12), (80, 24), (120, 32)] {
+            let mut app = App::new("");
+            for code in [
+                KeyCode::Char('?'),
+                KeyCode::Esc,
+                KeyCode::Down,
+                KeyCode::Char(' '),
+                KeyCode::Char(' '),
+                KeyCode::Enter,
+                KeyCode::Char('p'),
+                KeyCode::Enter,
+                KeyCode::Char('x'),
+                KeyCode::Esc,
+                KeyCode::Tab,
+                KeyCode::Tab,
+                KeyCode::Char('z'),
+            ] {
+                app.key(code.into());
+                for _ in 0..5 {
+                    screen(&app, w, h);
+                    app.advance();
                 }
-                terminal.draw(|f| draw(f, &app)).unwrap();
-                app.advance();
             }
-            assert!(matches!(app.modal, Modal::Done(_)));
         }
+    }
+
+    #[test]
+    fn confirmation_names_source_version_and_size() {
+        let mut app = App::new("vlc");
+        app.key(KeyCode::Enter.into());
+        let text = screen(&app, 100, 24);
+        for part in ["instalować?", "vlc", "System", "MB", "Enter  instaluj"] {
+            assert!(text.contains(part), "brak {part}:\n{text}");
+        }
+    }
+
+    #[test]
+    fn mouse_picks_rows_and_tabs() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let mut app = App::new("");
+        screen(&app, 100, 24);
+        let click = |app: &mut App, column, row| {
+            app.mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        // wiersze listy zaczynają się pod nagłówkiem, polem, linią i nazwami kolumn
+        click(&mut app, 10, 6);
+        assert_eq!(app.selected, 2);
+        click(&mut app, 18, 0);
+        assert_eq!(app.view, View::Installed);
+    }
+
+    #[test]
+    fn enter_is_described_the_same_way_everywhere() {
+        let mut app = App::new("htop");
+        assert!(screen(&app, 100, 24).contains("uruchom"));
+        app.key(KeyCode::Right.into());
+        assert!(!screen(&app, 100, 24).contains("instaluj"));
     }
 }

@@ -390,7 +390,10 @@ fn assume_yes(mut step: Step) -> Step {
         Some("pacman" | "paru" | "yay") => step.push("--noconfirm".into()),
         Some("apt-get" | "dnf") => step.push("-y".into()),
         // Bez tego instalacja z zależnościami staje na „Continue? [y/N]” i z okna zawsze pada.
-        Some("rpm-ostree") => step.push("--assumeyes".into()),
+        // `upgrade` i `refresh-md` nie znają tego przełącznika.
+        Some("rpm-ostree") if step.iter().any(|w| w == "install" || w == "uninstall") => {
+            step.push("--assumeyes".into());
+        }
         _ => {}
     }
     step
@@ -929,13 +932,8 @@ fn words(s: &[&str]) -> Step {
     s.iter().map(|w| w.to_string()).collect()
 }
 
-fn update(
-    env: &Env,
-    no_confirm: bool,
-    gui: bool,
-    json_mode: bool,
-    only_programs: bool,
-) -> Result<i32, String> {
+/// Wszystkie kroki aktualizacji i osobno krok systemu (ma własne kody wyjścia).
+pub fn update_steps(env: &Env, gui: bool, only_programs: bool) -> (Vec<Step>, Option<Step>) {
     let mut steps = vec![if only_programs {
         words(&["flatpak", "update", "--user"])
     } else {
@@ -962,6 +960,22 @@ fn update(
             steps.push(words(&["distrobox", "upgrade", &cname]));
         }
     }
+    (steps, system_step)
+}
+
+/// Aktualizacja wszystkiego z interfejsu: zgoda już jest.
+pub fn update_all(env: &Env) -> Result<(), String> {
+    update(env, true, false, false, false).map(|_| ())
+}
+
+fn update(
+    env: &Env,
+    no_confirm: bool,
+    gui: bool,
+    json_mode: bool,
+    only_programs: bool,
+) -> Result<i32, String> {
+    let (steps, system_step) = update_steps(env, gui, only_programs);
     let steps = prepared(steps, no_confirm);
     if !json_mode {
         step("Aktualizacja wszystkiego");
@@ -1334,6 +1348,12 @@ mod tests {
         for line in ["remove x --json --gui", "remove x --json --nc", "list --json", "remove x"] {
             assert!(!refused(line), "{line}");
         }
+    }
+
+    #[test]
+    fn upgrade_gets_no_assumeyes() {
+        let upgrade = words(&["sudo", "rpm-ostree", "upgrade"]);
+        assert_eq!(assume_yes(upgrade.clone()), upgrade);
     }
 
     #[test]
