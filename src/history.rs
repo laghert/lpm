@@ -2,6 +2,7 @@
 //! (`~/.local/state/lpm/apps.json`).
 
 use crate::demo::Source;
+use crate::journal;
 use crate::registry::{self, Record, Registry, RegistryPaths};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -68,14 +69,23 @@ pub fn add(name: &str, source: Source, id: &str) -> Result<(), String> {
         legacy_id: None,
     };
     reg.put(rec);
-    reg.save(&paths.apps_json())
+    reg.save(&paths.apps_json())?;
+    journal::log(journal::Action::Install, source, id, name);
+    Ok(())
 }
 
 pub fn forget(source: Source, id: &str) -> Result<(), String> {
     let paths = RegistryPaths::current().ok_or("brak katalogu domowego")?;
     let _ = registry::migrate(&paths);
     let mut reg = Registry::load_raw(&paths.apps_json())?;
+    let name = reg
+        .apps
+        .iter()
+        .find(|e| e.source == source && (e.package == id || e.id == id))
+        .map_or_else(|| id.to_string(), |e| e.name.clone());
     reg.apps
         .retain(|e| !(e.source == source && (e.package == id || e.id == id)));
-    reg.save(&paths.apps_json())
+    reg.save(&paths.apps_json())?;
+    journal::log(journal::Action::Remove, source, id, &name);
+    Ok(())
 }

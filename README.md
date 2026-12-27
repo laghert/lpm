@@ -36,7 +36,17 @@ lpm remove vlc         # -r
 lpm update             # -u  (flatpaki i system)
 lpm refresh            # -ref
 lpm --ver
+lpm history            # co i kiedy; lpm undo cofa ostatnią zmianę
+lpm hold vlc           # nie aktualizuj (Flatpak, pacman); lpm unhold vlc
+lpm export lista.json  # na drugim komputerze: lpm import lista.json
+lpm clean              # nieużywane runtime'y i pamięć podręczna
+lpm rollback           # poprzednia wersja systemu (rpm-ostree)
+lpm info vlc --json
+lpm completions fish >~/.config/fish/completions/lpm.fish
 ```
+
+Przed instalacją lpm sprawdza wolne miejsce, pokazuje uprawnienia Flatpaka, a dla AUR PKGBUILD
+(przy kolejnej instalacji same różnice). Historia obejmuje zmiany od wprowadzenia dziennika.
 
 ## Interfejs
 

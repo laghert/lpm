@@ -124,6 +124,25 @@ pub fn search(query: &str, skip_flatpak: bool) -> Value {
     json!({ "packages": list, "errors": errors })
 }
 
+/// Jeden program: pierwsze dokładne trafienie z wyszukiwania.
+pub fn info(query: &str) -> Result<Value, String> {
+    let all = search(query, false);
+    let wanted = query.to_lowercase();
+    let same = |v: &Value| v.as_str().is_some_and(|s| s.to_lowercase() == wanted);
+    all["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|p| {
+            same(&p["name"])
+                || p["variants"]
+                    .as_array()
+                    .is_some_and(|v| v.iter().any(|v| same(&v["id"])))
+        })
+        .cloned()
+        .ok_or_else(|| format!("nie ma dokładnie „{query}”"))
+}
+
 /// Wspólna lista zainstalowanych (migracja z Amethystem + `installed.tsv`), bez programów usuniętych poza lpm.
 pub fn list() -> Value {
     let env = Env::detect();
