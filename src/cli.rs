@@ -11,7 +11,7 @@ use crate::search;
 use crate::show;
 use crate::term::{self, note, paint, step};
 use crate::pick;
-use crate::{history, index, system, ubuntu};
+use crate::{history, index, system, ubuntu, windows};
 use serde_json::json;
 use std::io::{BufRead, IsTerminal, Write};
 
@@ -808,7 +808,13 @@ fn remove_one(env: &Env, name: &str, how: &How) -> Result<(), String> {
         let tasks = pkgfile::removal(&paths, rec);
         run_pkgfile_tasks(&tasks, how.json)?;
         // Windows: lpm tylko otwiera Bottles i nie wie, czy program zniknął
+        let entries_gone = rec.source == Source::Windows && {
+            windows::refresh(&paths);
+            !rec.desktop_files.is_empty()
+                && rec.desktop_files.iter().all(|f| !std::path::Path::new(f).exists())
+        };
         let gone = rec.source != Source::Windows
+            || entries_gone
             || (!how.json
                 && !no_confirm
                 && matches!(
@@ -1172,6 +1178,12 @@ pub fn run(args: Args) -> Result<i32, String> {
                 Ok(0)
             } else {
                 run_pkgfile_tasks(&tasks, json)?;
+                // uzupełnia też wpisy programów zainstalowanych wcześniej
+                if kind == FileKind::Windows
+                    && let Some(paths) = RegistryPaths::current()
+                {
+                    windows::refresh(&paths);
+                }
                 if json {
                     api::emit(json!({ "event": "done", "ok": true, "kind": kind.short_id() }));
                 } else {

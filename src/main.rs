@@ -22,6 +22,7 @@ mod system;
 mod term;
 mod ubuntu;
 mod ui;
+mod windows;
 
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind,
