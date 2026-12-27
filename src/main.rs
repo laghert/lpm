@@ -23,9 +23,20 @@ mod term;
 mod ubuntu;
 mod ui;
 
-use crossterm::event::{self, Event, KeyEventKind};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind,
+};
 use std::io::IsTerminal;
 use std::time::Duration;
+
+fn mouse(on: bool) {
+    let mut out = std::io::stdout();
+    let _ = if on {
+        crossterm::execute!(out, EnableMouseCapture)
+    } else {
+        crossterm::execute!(out, DisableMouseCapture)
+    };
+}
 
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -59,31 +70,68 @@ fn main() -> std::io::Result<()> {
         app::App::live(&query)
     };
     let mut terminal = ratatui::init();
+    // po panice terminal nie może dalej zgłaszać ruchów myszy
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        mouse(false);
+        hook(info);
+    }));
+    mouse(true);
     let result = (|| -> std::io::Result<()> {
         while !app.quit {
-            if let Some(steps) = app.terminal_job() {
+            if app.handoff || app.launch.is_some() {
+                mouse(false);
                 ratatui::restore();
                 println!();
-                let result = backend::execute(&steps, "Pracuję");
-                if let Err(e) = &result {
-                    println!("{e}");
+                let report = |result: &Result<(), String>| {
+                    if let Err(e) = result {
+                        println!("{e}");
+                    }
+                };
+                let mut results = Vec::new();
+                if let Some(command) = app.launch.take() {
+                    report(&backend::execute(&[command], "Uruchamiam"));
+                } else {
+                    let env = app.env();
+                    for job in app.take_terminal() {
+                        // aktualizacja wszystkiego sama się przedstawia
+                        if job.item.is_some() {
+                            println!("◆ {}", job.title());
+                        }
+                        let result = match (&job.run, &env) {
+                            (app::Run::Terminal(steps), _) => backend::execute(steps, "Pracuję"),
+                            (app::Run::UpdateAll, Some(env)) => cli::update_all(env),
+                            _ => Ok(()),
+                        };
+                        report(&result);
+                        results.push((job, result));
+                    }
                 }
                 println!("\nNaciśnij Enter, aby wrócić do lpm.");
                 let _ = std::io::stdin().read_line(&mut String::new());
                 terminal = ratatui::init();
-                app.finish_terminal(result);
+                mouse(true);
+                app.finish_terminal(results);
             }
             terminal.draw(|frame| ui::draw(frame, &app))?;
-            if event::poll(Duration::from_millis(33))?
-                && let Event::Key(key) = event::read()?
-                && key.kind == KeyEventKind::Press
-            {
-                app.key(key);
+            // wszystkie czekające zdarzenia naraz, żeby kółko myszy nie zostawało w tyle
+            let mut wait = Duration::from_millis(33);
+            while event::poll(wait)? {
+                wait = Duration::ZERO;
+                match event::read()? {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => app.key(key),
+                    Event::Mouse(event) => app.mouse(event),
+                    _ => {}
+                }
+                if app.quit || app.handoff || app.launch.is_some() {
+                    break;
+                }
             }
             app.advance();
         }
         Ok(())
     })();
+    mouse(false);
     ratatui::restore();
     result
 }

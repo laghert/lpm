@@ -3,10 +3,10 @@
 Jeden menedżer pakietów z interfejsem w terminalu: system (`rpm-ostree --apply-live`), Flatpak,
 distrobox (deb, rpm, pacman, AUR) i programy dla Windows przez Lutrisa.
 
-**Instaluje i usuwa flatpaki i pakiety systemowe**, po potwierdzeniu. System: `sudo rpm-ostree install
---apply-live` (tylko Fedora Atomic i CrystalOS; CrystalOS przestaje się po tym sam aktualizować,
-dopóki aktualizator używa `bootc upgrade`). Flatpaki (`--user`, a gdy repozytorium jest tylko
-systemowe, `--system`). Dla kontenerów i AUR `Enter` pokazuje polecenie, ale niczego nie uruchamia.
+**Instaluje, usuwa i aktualizuje programy**, po potwierdzeniu. System: `sudo rpm-ostree install
+--apply-live` (tylko Fedora Atomic i CrystalOS; na starszym CrystalOS, którego aktualizator znał
+tylko `bootc upgrade`, system przestaje się po tym sam aktualizować). Flatpaki (`--user`, a gdy repozytorium jest tylko
+systemowe, `--system`).
 
 - **flatpak:** `flatpak search`
 - **rpm:** `dnf repoquery`; bez `dnf` lista pakietów Fedory 45 i RPM Fusion (ok. 22 MB,
@@ -38,5 +38,24 @@ lpm refresh            # -ref
 lpm --ver
 ```
 
-Klawisze: `↑↓` program, `←→` źródło, `Enter` instaluj, `Del` usuń, `Ctrl+U` aktualizuj wszystko,
-`Tab` widok, `Esc` wyjście.
+## Interfejs
+
+Pisanie szuka (w widokach „Zainstalowane” i „Aktualizacje” filtruje). Po zejściu strzałką na listę
+działają też skróty literowe. Przed każdą zmianą jest potwierdzenie ze źródłem, wersją i rozmiarem;
+`p` pokazuje dokładne polecenia.
+
+| Klawisz | Co robi |
+| --- | --- |
+| `↑↓`, `PgUp`, `PgDn`, mysz | wybór programu |
+| `←→` | źródło |
+| `Enter` | instaluj, uruchom albo aktualizuj |
+| `Del` | usuń |
+| `Spacja` | zaznacz kilka naraz (na liście) |
+| `u` / `Ctrl+U` | aktualizuj wybrany flatpak / wszystko |
+| `x`, `Ctrl+X` | przerwij bieżące zadanie |
+| `Tab` | szukaj, zainstalowane, aktualizacje |
+| `?` | pomoc |
+| `Esc` | cofnij o krok, na końcu wyjście |
+
+Flatpaki instalują się w tle, jeden po drugim, a w tym czasie można szukać dalej. To, co potrzebuje
+hasła (system, kontenery, AUR), przejmuje na chwilę terminal.
