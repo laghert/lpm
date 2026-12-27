@@ -88,12 +88,13 @@ impl FileKind {
         }
     }
 
-    /// Domyślny kontener dla nowych instalacji i jego obraz toolboxowy.
+    /// Domyślny kontener dla nowych instalacji i jego obraz. Zwykłe obrazy dystrybucji zamiast
+    /// toolboxowych są dużo mniejsze, a czego brakuje, doinstaluje Distrobox.
     pub fn default_container(self) -> Option<(&'static str, &'static str)> {
         match self {
-            Self::Deb => Some(("lpm-deb", "quay.io/toolbx-images/debian-toolbox:13")),
-            Self::Rpm => Some(("lpm-rpm", "registry.fedoraproject.org/fedora-toolbox:45")),
-            Self::Aur | Self::Arch => Some(("lpm-arch", "quay.io/toolbx/arch-toolbox:latest")),
+            Self::Deb => Some(("lpm-deb", "docker.io/library/debian:13")),
+            Self::Rpm => Some(("lpm-rpm", "registry.fedoraproject.org/fedora:45")),
+            Self::Aur | Self::Arch => Some(("lpm-arch", "docker.io/library/archlinux:latest")),
             _ => None,
         }
     }
@@ -773,7 +774,7 @@ mod tests {
             &p,
             FileKind::Deb,
             &src.display().to_string(),
-            Some(("lpm-deb".into(), "quay.io/toolbx-images/debian-toolbox:13")),
+            Some(("lpm-deb".into(), "docker.io/library/debian:13")),
         )
         .unwrap();
         let argv = &prep.tasks.last().unwrap().argv;
