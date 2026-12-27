@@ -4,6 +4,7 @@
 
 use crate::demo::Source;
 use crate::registry::{self, Record, Registry, RegistryPaths};
+use crate::windows;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -634,6 +635,18 @@ pub fn record(
 
     let _ = registry::migrate(paths);
     let mut reg = Registry::load_raw(&paths.apps_json())?;
+    if done.kind == FileKind::Windows {
+        // ponowne uruchomienie instalatora nie tworzy nowych wpisów: zostają poprzednie
+        if let Some(old) = reg.apps.iter().find(|a| a.id == rec.id) {
+            rec.name = old.name.clone();
+            rec.desktop_files = old.desktop_files.clone();
+        }
+        let created = windows::refresh(paths);
+        if let Some(first) = created.first() {
+            rec.name = first.title.clone();
+            rec.desktop_files = created.iter().map(|c| c.desktop.clone()).collect();
+        }
+    }
     reg.put(rec.clone());
     reg.save(&paths.apps_json())?;
     Ok(rec)
