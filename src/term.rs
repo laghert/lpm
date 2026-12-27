@@ -42,20 +42,32 @@ pub fn paint(code: &str, text: &str) -> String {
     }
 }
 
+/// Wiersz na wyjście. Zamknięty potok (`lpm … | head`) to nie błąd, więc bez `println!`.
+pub fn out(line: &str) {
+    let _ = writeln!(std::io::stdout(), "{line}");
+}
+
+/// Bez nowego wiersza i od razu na ekran (animacje).
+pub fn show(text: &str) {
+    let mut stdout = std::io::stdout();
+    let _ = write!(stdout, "{text}");
+    let _ = stdout.flush();
+}
+
 pub fn step(text: &str) {
-    println!("{} {}", paint(PINK, "◆"), paint("1", text));
+    out(&format!("{} {}", paint(PINK, "◆"), paint("1", text)));
 }
 
 pub fn done(text: &str) {
-    println!("{} {}", paint(GREEN, "✓"), paint("1", text));
+    out(&format!("{} {}", paint(GREEN, "✓"), paint("1", text)));
 }
 
 pub fn note(text: &str) {
-    println!("  {}", paint(DIM, text));
+    out(&format!("  {}", paint(DIM, text)));
 }
 
 pub fn warn(text: &str) {
-    println!("  {}", paint(AMBER, &format!("! {text}")));
+    out(&format!("  {}", paint(AMBER, &format!("! {text}"))));
 }
 
 /// Po jednym kroku „✓ Zainstalowano” mówi to samo co wiersz etapu, więc ten znika.

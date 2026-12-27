@@ -78,32 +78,38 @@ fn pacman(all: &str, explicit: &str, foreign: &str) -> Vec<Installed> {
 }
 
 pub fn scan(env: &Env) -> Vec<Installed> {
-    let mut found = output(
+    // każdy menedżer pytamy w osobnym wątku: razem trwa to tyle, co najwolniejszy
+    let ask = |wanted: bool, program: &'static str, args: &'static [&'static str]| {
+        wanted.then(|| std::thread::spawn(move || output(program, args).unwrap_or_default()))
+    };
+    let answer = |job: Option<std::thread::JoinHandle<String>>| {
+        job.and_then(|j| j.join().ok()).unwrap_or_default()
+    };
+    let flatpak = ask(
+        true,
         "flatpak",
         &["list", "--app", "--columns=application,name,version"],
-    )
-    .map(|o| flatpaks(&o))
-    .unwrap_or_default();
-    if env.ostree {
-        found.extend(
-            system::layered()
-                .iter()
-                .map(|p| item(Source::Ostree, p, p, "", true)),
-        );
-    }
-    if env.snap
-        && let Some(list) = output("snap", &["list"])
-    {
-        found.extend(list.lines().skip(1).filter_map(|line| {
-            let mut c = line.split_whitespace();
-            let (name, version) = (c.next()?, c.next()?);
-            Some(item(Source::Snap, name, name, version, true))
-        }));
-    }
-    if env.arch {
-        let run = |args: &[&str]| output("pacman", args).unwrap_or_default();
-        found.extend(pacman(&run(&["-Q"]), &run(&["-Qeq"]), &run(&["-Qmq"])));
-    }
+    );
+    let layered = env.ostree.then(|| std::thread::spawn(system::layered));
+    let snap = ask(env.snap, "snap", &["list"]);
+    let all = ask(env.arch, "pacman", &["-Q"]);
+    let explicit = ask(env.arch, "pacman", &["-Qeq"]);
+    let foreign = ask(env.arch, "pacman", &["-Qmq"]);
+
+    let mut found = flatpaks(&answer(flatpak));
+    found.extend(
+        layered
+            .and_then(|j| j.join().ok())
+            .unwrap_or_default()
+            .iter()
+            .map(|p| item(Source::Ostree, p, p, "", true)),
+    );
+    found.extend(answer(snap).lines().skip(1).filter_map(|line| {
+        let mut c = line.split_whitespace();
+        let (name, version) = (c.next()?, c.next()?);
+        Some(item(Source::Snap, name, name, version, true))
+    }));
+    found.extend(pacman(&answer(all), &answer(explicit), &answer(foreign)));
     found.extend(
         appimage::installed()
             .iter()

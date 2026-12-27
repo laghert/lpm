@@ -1,11 +1,12 @@
 //! Wyjście dla innych programów (LStore, Amethyst, Quartz): JSON i NDJSON na standardowe wyjście.
 
 use crate::backend::{self, Env};
-use crate::demo::{Source, Variant};
+use crate::demo::{Package, Source, Variant};
 use crate::pkgfile::{self, FileKind};
 use crate::registry::{self, RegistryPaths};
 use crate::search::{self, BACKENDS, Backend};
-use crate::{scan, system};
+use crate::scan::{self, Installed};
+use crate::system;
 use serde_json::{Value, json};
 use std::io::Write;
 use std::sync::mpsc::channel;
@@ -27,7 +28,15 @@ fn from_window(env: &Env, source: Source) -> Result<(), &'static str> {
 }
 
 /// Szuka we wszystkich źródłach naraz. Flatpaki pomija, gdy pytający ma je sam.
-pub fn search(query: &str, skip_flatpak: bool) -> Value {
+/// Wyniki ze wszystkich źródeł, ułożone, razem z tym, co już jest zainstalowane.
+#[derive(Default)]
+pub struct Found {
+    pub packages: Vec<Package>,
+    pub errors: Vec<String>,
+    pub have: Vec<Installed>,
+}
+
+pub fn collect(query: &str, skip_flatpak: bool) -> Found {
     let env = Env::detect();
     let (tx, rx) = channel();
     let backends: Vec<Backend> = BACKENDS
@@ -41,6 +50,11 @@ pub fn search(query: &str, skip_flatpak: bool) -> Value {
         });
     }
     drop(tx);
+    // zainstalowane sprawdzamy w tym czasie, a nie dopiero po wynikach
+    let scanning = {
+        let env = env.clone();
+        std::thread::spawn(move || scan::scan(&env))
+    };
     // powolne źródło nie może trzymać okna w nieskończoność
     let deadline = Instant::now() + Duration::from_secs(25);
     let (mut packages, mut errors, mut answered) = (Vec::new(), Vec::new(), Vec::new());
@@ -72,7 +86,20 @@ pub fn search(query: &str, skip_flatpak: bool) -> Value {
             .then(b.popularity.total_cmp(&a.popularity))
             .then(a.name.cmp(&b.name))
     });
-    let have = scan::scan(&env);
+    Found {
+        packages,
+        errors,
+        have: scanning.join().unwrap_or_default(),
+    }
+}
+
+pub fn search(query: &str, skip_flatpak: bool) -> Value {
+    let env = Env::detect();
+    let Found {
+        packages,
+        errors,
+        have,
+    } = collect(query, skip_flatpak);
     let list: Vec<Value> = packages
         .iter()
         .take(80)

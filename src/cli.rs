@@ -8,38 +8,12 @@ use crate::pkgfile::{self, FileKind};
 use crate::registry::{self, Registry, RegistryPaths};
 use crate::scan::{self, Installed};
 use crate::search;
+use crate::show;
 use crate::term::{self, note, paint, step};
 use crate::pick;
 use crate::{history, index, system, ubuntu};
 use serde_json::json;
 use std::io::{BufRead, IsTerminal, Write};
-
-pub const HELP: &str = "lpm – laghert package manager
-
-  lpm                        interfejs z wyszukiwaniem
-  lpm NAZWA                  interfejs od razu z zapytaniem
-  lpm install NAZWA…   -i    zainstaluj pakiet lub plik (.deb, .rpm, .pkg.tar.zst,
-                             .AppImage, .exe, .msi, .flatpakref)
-  lpm aur NAZWA              zainstaluj pakiet z AUR w kontenerze
-  lpm setup RODZAJ           przygotuj środowisko: deb | rpm | arch | aur | windows
-  lpm remove NAZWA|ID… -r    usuń program lub pakiet
-  lpm run NAZWA [ARG…]       uruchom zainstalowany program
-  lpm list [NAZWA]     -l    wszystko, co masz zainstalowane (◆ przez lpm)
-  lpm list --all             także zależności
-  lpm search NAZWA --json    wyszukiwanie w formacie JSON
-  lpm plan install|remove X  pokaż plan poleceń (ID z --from albo plik)
-  lpm update           -u    zaktualizuj system, Flatpaki i używane kontenery
-  lpm update --containers    tylko programy z kontenerów i Twoje Flatpaki, bez systemu
-  lpm refresh          -ref  odśwież listy pakietów
-  lpm migrate                przenieś rejestr ~/.local/share/amethyst/apps.json
-  lpm --ver                  wersja
-  lpm --demo                 przykładowe dane, instalacje na niby
-
-  --vendor:ŹRÓDŁO            tylko stamtąd: flathub, fedora, ubuntu, arch, aur, snap, system
-  --debug                    pokaż polecenia i pełne wyjście narzędzi pod spodem
-  --json                     wyjście JSON (NDJSON z postępem dla install/remove/setup/update)
-  --gui                      tryb dla okien (pkexec zamiast sudo, bez pytań)
-  --nc, --no-confirm         nie pytaj o potwierdzenie";
 
 #[derive(Debug, PartialEq)]
 pub enum Cmd {
@@ -61,6 +35,9 @@ pub enum Cmd {
     Help,
     /// `search NAZWA --json`
     SearchJson(String),
+    /// Nazwa i czy pokazać wszystko.
+    Search(String, bool),
+    Info(String),
     ListJson,
     /// `plan install|remove ID_OR_FILE [--from ŹRÓDŁO]`
     Plan {
@@ -85,6 +62,73 @@ pub struct Args {
     pub no_flatpak: bool,
     /// `update --containers`: bez aktualizacji systemu (dla okna Amethyst).
     pub containers: bool,
+}
+
+const COMMANDS: [&str; 13] = [
+    "install", "remove", "run", "list", "update", "refresh", "search", "plan", "aur", "setup",
+    "migrate", "info", "help",
+];
+const OPTIONS: [&str; 10] = [
+    "--no-confirm",
+    "--demo",
+    "--all",
+    "--containers",
+    "--debug",
+    "--json",
+    "--gui",
+    "--vendor",
+    "--help",
+    "--version",
+];
+
+/// Ile liter trzeba zmienić; zamiana sąsiednich liczy się za jedną.
+fn distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut d = vec![vec![0; b.len() + 1]; a.len() + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in d[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            d[i][j] = (d[i - 1][j] + 1)
+                .min(d[i][j - 1] + 1)
+                .min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+            }
+        }
+    }
+    d[a.len()][b.len()]
+}
+
+/// Literówka w poleceniu. Samo jedno słowo to zwykle nazwa programu, więc tam ostrożniej.
+fn meant(word: &str, alone: bool) -> Option<&'static str> {
+    let (least, most) = if alone { (5, 1) } else { (3, 2) };
+    if word.chars().count() < least {
+        return None;
+    }
+    COMMANDS
+        .into_iter()
+        .map(|c| (distance(word, c), c))
+        .filter(|&(d, _)| d > 0 && d <= most && d < word.chars().count() / 2)
+        .min_by_key(|&(d, _)| d)
+        .map(|(_, c)| c)
+}
+
+fn unknown_option(option: &str) -> String {
+    let close = OPTIONS
+        .into_iter()
+        .map(|o| (distance(option, o), o))
+        .filter(|&(d, _)| d <= 2)
+        .min_by_key(|&(d, _)| d);
+    match close {
+        Some((_, o)) => format!("nieznana opcja: {option}; czy chodziło o {o}?"),
+        None => format!("nieznana opcja: {option} (lista: lpm --help)"),
+    }
 }
 
 fn vendor_arg(name: &str) -> Result<Source, String> {
@@ -173,9 +217,9 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             "-u" => "update",
             "-ref" => "refresh",
             // literówka w przełączniku nie może po cichu zmienić znaczenia polecenia
-            a if a.starts_with('-') => return Err(format!("nieznana opcja: {a}")),
+            a if a.starts_with('-') => return Err(unknown_option(a)),
             a @ ("install" | "remove" | "run" | "list" | "update" | "refresh" | "search"
-            | "plan" | "aur" | "setup" | "migrate")
+            | "plan" | "aur" | "setup" | "migrate" | "info")
                 if command.is_none() && words.is_empty() =>
             {
                 a
@@ -197,7 +241,20 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             Err(format!("niepotrzebne argumenty: {}", words.join(" ")))
         }
     };
+    if command.is_none()
+        && let Some(first) = words.first()
+        && let Some(meant) = meant(first, words.len() == 1)
+    {
+        return Err(format!(
+            "nie ma polecenia „{first}”; czy chodziło o „lpm {meant}”? (szukanie: lpm search {first})"
+        ));
+    }
     let cmd = match command {
+        Some("search") if !json && !demo && !words.is_empty() => Cmd::Search(words.join(" "), all),
+        Some("info") => match words.as_slice() {
+            [name] => Cmd::Info(name.clone()),
+            _ => return Err("użycie: lpm info NAZWA|NUMER".into()),
+        },
         Some("search") if json => Cmd::SearchJson(words.join(" ")),
         Some("list") if json => no_extra(Cmd::ListJson)?,
         Some("plan") => match words.as_slice() {
@@ -354,6 +411,7 @@ fn prepared(steps: Vec<Step>, no_confirm: bool) -> Vec<Step> {
 }
 
 /// Jak wykonać polecenie.
+#[derive(Clone)]
 struct How {
     from: Option<Source>,
     no_confirm: bool,
@@ -468,7 +526,7 @@ fn install_one(env: &Env, name: &str, how: &How) -> Result<(), String> {
             if term::debug() {
                 note(&format!("{}: {}", i.source.label(), i.id));
             }
-            note(&format!("uruchom: lpm run {name}"));
+            note(&format!("uruchom: lpm run {}", how.alias.as_deref().unwrap_or(name)));
         }
         return Ok(());
     }
@@ -476,7 +534,12 @@ fn install_one(env: &Env, name: &str, how: &How) -> Result<(), String> {
         && !no_confirm
         && std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal();
-    let mut found = pick::find(env, name, from, !how.json)?;
+    let wait = if interactive {
+        pick::Wait::Patience
+    } else {
+        pick::Wait::All
+    };
+    let mut found = pick::find(env, name, from, !how.json, wait)?;
     // bez pytania wolno tylko to, o co dokładnie poproszono
     if !interactive {
         found.retain(|f| f.exact);
@@ -499,7 +562,9 @@ fn install_one(env: &Env, name: &str, how: &How) -> Result<(), String> {
         ));
     }
     // pod taką nazwą program będzie znany: wpisaną, a gdy wybrano coś innego, to jego własną
-    let shown = if picked.exact {
+    let shown = if let Some(alias) = &how.alias {
+        alias.clone()
+    } else if picked.exact {
         name.to_string()
     } else {
         picked.name.clone()
@@ -860,58 +925,6 @@ fn run_one(env: &Env, name: &str, extra: &[String], from: Option<Source>) -> Res
     std::process::exit(status.code().unwrap_or(1));
 }
 
-fn list(env: &Env, filter: &str, all: bool) -> Result<(), String> {
-    let filter = filter.to_lowercase();
-    let shown: Vec<Installed> = scan::scan(env)
-        .into_iter()
-        .filter(|i| all || i.explicit)
-        .filter(|i| {
-            i.id.to_lowercase().contains(&filter) || i.name.to_lowercase().contains(&filter)
-        })
-        .collect();
-    if shown.is_empty() {
-        note("Nic takiego nie jest zainstalowane.");
-        return Ok(());
-    }
-    let mut groups: Vec<(&str, Vec<&Installed>)> = Vec::new();
-    for i in &shown {
-        match groups.iter_mut().find(|(name, _)| *name == origin(i.source)) {
-            Some((_, members)) => members.push(i),
-            None => groups.push((origin(i.source), vec![i])),
-        }
-    }
-    let mut out = std::io::stdout().lock();
-    for (name, members) in &groups {
-        let title = format!(
-            "\n{} {}",
-            paint("1;38;2;255;143;208", name),
-            paint("38;2;128;120;156", &format!("({})", members.len()))
-        );
-        // zamknięty potok (np. `lpm list | head`) kończy wypisywanie bez błędu
-        if writeln!(out, "{title}").is_err() {
-            return Ok(());
-        }
-        for i in members {
-            let mark = if i.ours {
-                paint("38;2;255;143;208", "◆")
-            } else {
-                paint("38;2;120;220;150", "✓")
-            };
-            let id = if i.id == i.name || !term::debug() {
-                ""
-            } else {
-                &i.id
-            };
-            let version = paint("38;2;128;120;156", &i.version);
-            if writeln!(out, "  {mark} {:<34} {version}  {id}", i.name).is_err() {
-                return Ok(());
-            }
-        }
-    }
-    let _ = writeln!(out, "\nrazem: {}", shown.len());
-    Ok(())
-}
-
 fn words(s: &[&str]) -> Step {
     s.iter().map(|w| w.to_string()).collect()
 }
@@ -956,6 +969,8 @@ fn update(
     }
     // Błąd jednego źródła nie zatrzymuje pozostałych.
     let mut failed = Vec::new();
+    let mut summary = Vec::new();
+    let started = std::time::Instant::now();
     let mut skipped_broken = false;
     let total = steps.len();
     for (i, s) in steps.iter().enumerate() {
@@ -976,8 +991,14 @@ fn update(
                 "total": total,
             }));
         }
+        let before = failed.len();
+        let shown = if total > 1 && !json_mode {
+            format!("[{}/{total}] {label}", i + 1)
+        } else {
+            label.to_string()
+        };
         if is_system_upgrade && system::is_crystalos() {
-            match backend::execute_status(s, label) {
+            match backend::execute_status(s, &shown) {
                 Ok(code) => match system::interpret_upgrade_exit(code) {
                     system::UpgradeOutcome::Ok => {}
                     system::UpgradeOutcome::SkippedBroken => {
@@ -999,9 +1020,23 @@ fn update(
                 },
                 Err(e) => failed.push(e),
             }
-        } else if let Err(e) = backend::execute(std::slice::from_ref(s), label) {
+        } else if let Err(e) = backend::execute(std::slice::from_ref(s), &shown) {
             failed.push(e);
         }
+        summary.push((label, failed.len() == before));
+    }
+    if !json_mode && total > 1 {
+        term::out("");
+        for (label, ok) in &summary {
+            let mark = if *ok {
+                paint("38;2;120;220;150", "✓")
+            } else {
+                paint("38;2;245;196;81", "✗")
+            };
+            term::out(&format!("  {mark} {label}"));
+        }
+        let s = started.elapsed().as_secs();
+        note(&format!("czas: {}:{:02}", s / 60, s % 60));
     }
     if !failed.is_empty() {
         return Err(failed.join("; "));
@@ -1066,11 +1101,11 @@ pub fn run(args: Args) -> Result<i32, String> {
             Err("z --json dodaj --no-confirm albo --gui".into())
         }
         Cmd::SearchJson(query) => {
-            println!("{}", api::search(query.trim(), no_flatpak));
+            term::out(&api::search(query.trim(), no_flatpak).to_string());
             Ok(0)
         }
         Cmd::ListJson => {
-            println!("{}", api::list());
+            term::out(&api::list().to_string());
             Ok(0)
         }
         Cmd::Plan { remove, id } => {
@@ -1085,11 +1120,32 @@ pub fn run(args: Args) -> Result<i32, String> {
         }
         Cmd::Install(names) => {
             let env = Env::detect();
+            // numery czytamy przed instalacją: wszystkie z tego samego wyszukiwania
             names
                 .iter()
-                .try_for_each(|n| install_one(&env, n, &how))
+                .map(|n| match n.parse::<usize>() {
+                    Ok(number) if !how.json => show::numbered(number).map(|p| {
+                        let how = How {
+                            from: Some(p.source),
+                            alias: how.alias.clone().or(Some(p.name)),
+                            ..how.clone()
+                        };
+                        (p.id, how)
+                    }),
+                    _ => Ok((n.clone(), how.clone())),
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .and_then(|wanted| {
+                    wanted
+                        .iter()
+                        .try_for_each(|(name, how)| install_one(&env, name, how))
+                })
                 .map(|()| 0)
         }
+        Cmd::Search(query, all) => {
+            show::search(&Env::detect(), query.trim(), from, all).map(|()| 0)
+        }
+        Cmd::Info(name) => show::info(&Env::detect(), &name, from).map(|()| 0),
         Cmd::Aur(name) => install_pkgfile(FileKind::Aur, &name, &how).map(|()| 0),
         Cmd::Setup(kind) => {
             let tasks = pkgfile::setup(kind);
@@ -1140,15 +1196,15 @@ pub fn run(args: Args) -> Result<i32, String> {
                 .map(|()| 0)
         }
         Cmd::Run(name, extra) => run_one(&Env::detect(), &name, &extra, from).map(|()| 0),
-        Cmd::List(filter, all) => list(&Env::detect(), &filter, all).map(|()| 0),
+        Cmd::List(filter, all) => show::list(&Env::detect(), &filter, all).map(|()| 0),
         Cmd::Update => update(&Env::detect(), no_confirm, gui, json, containers),
         Cmd::Refresh => refresh(&Env::detect()).map(|()| 0),
         Cmd::Version => {
-            println!("lpm {}", env!("CARGO_PKG_VERSION"));
+            term::out(concat!("lpm ", env!("CARGO_PKG_VERSION")));
             Ok(0)
         }
         Cmd::Help => {
-            println!("{HELP}");
+            show::help();
             Ok(0)
         }
         Cmd::Tui { .. } => Ok(0),
@@ -1228,6 +1284,19 @@ mod tests {
                 demo: false
             }
         );
+    }
+
+    #[test]
+    fn typos_get_a_hint_and_program_names_do_not() {
+        assert!(p("serach vlc").unwrap_err().contains("lpm search"));
+        assert!(p("instal vlc").unwrap_err().contains("lpm install"));
+        assert!(p("updat").unwrap_err().contains("lpm update"));
+        assert!(p("--jsno").unwrap_err().contains("--json"));
+        for name in ["steam", "helm", "vlc", "gimp", "visual studio", "obs studio", "heroic"] {
+            assert!(matches!(p(name).unwrap().cmd, Cmd::Tui { .. }), "{name}");
+        }
+        assert_eq!(p("search vlc").unwrap().cmd, Cmd::Search("vlc".into(), false));
+        assert_eq!(p("info 2").unwrap().cmd, Cmd::Info("2".into()));
     }
 
     #[test]

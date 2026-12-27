@@ -1,9 +1,11 @@
 //! Lista pakietów Fedory i RPM Fusion w pamięci podręcznej, dla komputerów bez `dnf`.
 //! Pobierana z dl.fedoraproject.org (ok. 21 MB), odświeżana po tygodniu.
 
+use crate::net;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,7 +60,7 @@ fn fresh(path: &Path) -> bool {
         .is_ok_and(|t| t.elapsed().is_ok_and(|age| age < MAX_AGE))
 }
 
-/// Wczytuje indeks, a gdy go nie ma albo jest stary, najpierw pobiera.
+/// Wczytuje indeks, a gdy go nie ma, najpierw pobiera. Stary odświeża w tle.
 /// Blokada sprawia, że kilka wyszukiwań naraz pobiera tylko raz.
 pub fn load() -> Result<Arc<Vec<Entry>>, String> {
     let mut loaded = LOADED.lock().map_err(|_| "indeks uszkodzony")?;
@@ -67,21 +69,66 @@ pub fn load() -> Result<Arc<Vec<Entry>>, String> {
     }
     let dir = cache_dir()?;
     let file = dir.join(format!("fedora-{FEDORA}-fusion.tsv"));
-    if !fresh(&file) {
+    if !file.exists() {
         DOWNLOADING.store(true, Ordering::Relaxed);
         let result = download(&dir, &file);
         DOWNLOADING.store(false, Ordering::Relaxed);
-        // bez sieci stara lista jest lepsza niż żadna
-        if let Err(e) = result
-            && !file.exists()
-        {
-            return Err(e);
-        }
+        result?;
+    } else if !fresh(&file) {
+        refresh_later();
     }
     let text = fs::read_to_string(&file).map_err(|e| e.to_string())?;
     let entries = Arc::new(text.lines().filter_map(from_line).collect::<Vec<_>>());
     *loaded = Some(entries.clone());
     Ok(entries)
+}
+
+/// Ukryte polecenie, którym lpm odświeża listy po cichu w osobnym procesie.
+pub const BACKGROUND: &str = "__odswiez-listy";
+
+/// Uruchamia odświeżanie, które przeżyje ten proces. Najwyżej jedno na raz.
+fn refresh_later() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if cfg!(test) || STARTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let Ok(dir) = cache_dir() else { return };
+    let lock = dir.join("refresh.lock");
+    // blokada po przerwanym procesie przestaje się liczyć po kwadransie
+    let stale = fs::metadata(&lock)
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > Duration::from_secs(900)));
+    if stale {
+        let _ = fs::remove_file(&lock);
+    }
+    if fs::File::create_new(&lock).is_err() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let _ = Command::new(exe)
+        .arg(BACKGROUND)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        // osobna grupa: Ctrl+C w terminalu go nie przerwie
+        .process_group(0)
+        .spawn();
+}
+
+/// Praca tamtego procesu: tylko listy, które już są i się zestarzały.
+pub fn refresh_stale() {
+    let Ok(dir) = cache_dir() else { return };
+    let fedora = dir.join(format!("fedora-{FEDORA}-fusion.tsv"));
+    if fedora.exists() && !fresh(&fedora) {
+        let _ = download(&dir, &fedora);
+    }
+    crate::ubuntu::refresh_stale(&dir);
+    crate::net::prune_lists();
+    let _ = fs::remove_file(dir.join("refresh.lock"));
+}
+
+pub fn is_fresh(path: &Path) -> bool {
+    fresh(path)
 }
 
 /// Pobiera listę od nowa, także gdy jest świeża. Zwraca liczbę pakietów.
@@ -92,27 +139,24 @@ pub fn refresh() -> Result<usize, String> {
     Ok(load()?.len())
 }
 
-/// Czyta listę z pliku, a gdy go nie ma albo jest stary, najpierw ją pobiera.
+/// Czyta listę z pliku, a gdy go nie ma, najpierw ją pobiera. Starą odświeża w tle.
 pub fn cached(
     file: &Path,
     download: impl FnOnce() -> Result<Vec<Entry>, String>,
 ) -> Result<Vec<Entry>, String> {
-    if !fresh(file) {
+    if !file.exists() {
         DOWNLOADING.store(true, Ordering::Relaxed);
         let result = download().and_then(|entries| save(file, &entries));
         DOWNLOADING.store(false, Ordering::Relaxed);
-        // bez sieci stara lista jest lepsza niż żadna
-        if let Err(e) = result
-            && !file.exists()
-        {
-            return Err(e);
-        }
+        result?;
+    } else if !fresh(file) {
+        refresh_later();
     }
     let text = fs::read_to_string(file).map_err(|e| e.to_string())?;
     Ok(text.lines().filter_map(from_line).collect())
 }
 
-fn save(target: &Path, entries: &[Entry]) -> Result<(), String> {
+pub fn save(target: &Path, entries: &[Entry]) -> Result<(), String> {
     if let Some(dir) = target.parent() {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
@@ -192,60 +236,44 @@ fn primary(repomd: &str) -> Option<(&str, &str)> {
 
 fn download(dir: &Path, target: &Path) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    type Job = Box<dyn FnOnce() -> Result<(PathBuf, &'static str), String> + Send>;
+    let jobs: Vec<Job> = REPOS
+        .iter()
+        .map(|&(mirror, repo)| Box::new(move || fetch_repo(mirror, repo)) as Job)
+        .collect();
     let mut packages = BTreeMap::new();
-    for (i, (mirror, repo)) in REPOS.iter().enumerate() {
-        let repomd = output(curl().arg(format!("{mirror}/{repo}/repodata/repomd.xml")))?;
-        let repomd = String::from_utf8_lossy(&repomd);
-        let (href, sum) = primary(&repomd).ok_or("nieznany format repomd.xml")?;
-        // Fedora pakuje listy zstd, RPM Fusion gzipem
-        let unpack = if href.ends_with(".zst") {
-            "zstd"
-        } else if href.ends_with(".gz") {
-            "gzip"
-        } else {
-            return Err(format!("nieobsługiwana kompresja: {href}"));
-        };
-        let part = dir.join(format!("primary-{i}-{}.part", std::process::id()));
-        let result = fetch_repo(
-            &format!("{mirror}/{repo}/{href}"),
-            sum,
-            unpack,
-            &part,
-            &mut packages,
-        );
-        let _ = fs::remove_file(&part);
-        result?;
+    // rozpakowujemy po kolei, żeby aktualizacje nadpisały wydanie
+    for (file, unpack) in net::together(jobs)? {
+        read_packed(&file, unpack, &mut packages)?;
     }
-    // zapis przez plik tymczasowy, żeby przerwanie nie zostawiło połowy indeksu
-    let tmp = target.with_extension(format!("tmp-{}", std::process::id()));
-    let mut out = BufWriter::new(fs::File::create(&tmp).map_err(|e| e.to_string())?);
-    for e in packages.values() {
-        writeln!(
-            out,
-            "{}\t{}\t{}\t{}",
-            e.name, e.version, e.size_mb, e.summary
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    out.flush().map_err(|e| e.to_string())?;
-    fs::rename(&tmp, target).map_err(|e| e.to_string())
+    save(target, &packages.into_values().collect::<Vec<_>>())
 }
 
-fn fetch_repo(
-    url: &str,
-    sum: &str,
+/// Lista jednego repozytorium i program, którym ją rozpakować.
+fn fetch_repo(mirror: &str, repo: &str) -> Result<(PathBuf, &'static str), String> {
+    let repomd = output(curl().arg(format!("{mirror}/{repo}/repodata/repomd.xml")))?;
+    let repomd = String::from_utf8_lossy(&repomd);
+    let (href, sum) = primary(&repomd).ok_or("nieznany format repomd.xml")?;
+    // Fedora pakuje listy zstd, RPM Fusion gzipem
+    let unpack = if href.ends_with(".zst") {
+        "zstd"
+    } else if href.ends_with(".gz") {
+        "gzip"
+    } else {
+        return Err(format!("nieobsługiwana kompresja: {href}"));
+    };
+    let file = net::fetch_checked(&format!("{mirror}/{repo}/{href}"), sum)?;
+    Ok((file, unpack))
+}
+
+fn read_packed(
+    file: &Path,
     unpack: &str,
-    part: &Path,
     packages: &mut BTreeMap<String, Entry>,
 ) -> Result<(), String> {
-    output(curl().arg("--output").arg(part).arg(url))?;
-    let actual = output(Command::new("sha256sum").arg(part))?;
-    if !String::from_utf8_lossy(&actual).starts_with(sum) {
-        return Err("suma kontrolna listy pakietów się nie zgadza".into());
-    }
     let mut child = Command::new(unpack)
         .args(["-dcq", "--"])
-        .arg(part)
+        .arg(file)
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| format!("{unpack}: {e}"))?;

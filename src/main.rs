@@ -7,14 +7,17 @@ mod appimage;
 mod backend;
 mod cli;
 mod demo;
+mod flathub;
 mod history;
 mod index;
 mod install;
+mod net;
 mod pick;
 mod pkgfile;
 mod registry;
 mod scan;
 mod search;
+mod show;
 mod system;
 mod term;
 mod ubuntu;
@@ -30,6 +33,10 @@ fn main() -> std::io::Result<()> {
         eprintln!("lpm: {message}");
         std::process::exit(1);
     };
+    if args.first().is_some_and(|a| a == index::BACKGROUND) {
+        index::refresh_stale();
+        return Ok(());
+    }
     let parsed = cli::parse(&args).unwrap_or_else(|e| fail(e));
     term::init(parsed.debug, parsed.json);
     let (query, demo) = if let cli::Cmd::Tui { query, demo } = &parsed.cmd {

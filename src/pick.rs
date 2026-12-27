@@ -35,6 +35,17 @@ pub struct Found {
     popularity: f32,
 }
 
+/// Ile czekać na wolniejsze źródła, gdy już jest co pokazać.
+const PATIENCE: Duration = Duration::from_millis(2500);
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Wait {
+    /// Na wszystkie źródła.
+    All,
+    /// Krótko: człowiek patrzy i sam wybiera.
+    Patience,
+}
+
 /// Nazwa źródła dla człowieka, nie nazwa narzędzia.
 pub fn vendor(source: Source) -> &'static str {
     match source {
@@ -212,8 +223,16 @@ pub fn rank(hits: Vec<Hit>, query: &str, limit: usize) -> Vec<Found> {
 }
 
 /// Pyta wszystkie źródła równolegle; z `show` kręci przy tym wskaźnik.
-pub fn find(env: &Env, query: &str, from: Option<Source>, show: bool) -> Result<Vec<Found>, String> {
+pub fn find(
+    env: &Env,
+    query: &str,
+    from: Option<Source>,
+    show: bool,
+    wait: Wait,
+) -> Result<Vec<Found>, String> {
     let sources = sources(env, from)?;
+    let asked = sources.iter().filter(|&&s| backend(s).is_some()).count();
+    let mut answered = 0;
     let (tx, rx) = channel();
     for &source in &sources {
         let Some(backend) = backend(source) else {
@@ -232,15 +251,27 @@ pub fn find(env: &Env, query: &str, from: Option<Source>, show: bool) -> Result<
     loop {
         match rx.recv_timeout(Duration::from_millis(80)) {
             Ok((source, _, Ok(mut got))) => {
+                answered += 1;
                 got.iter_mut().for_each(|h| h.variant.source = source);
                 hits.append(&mut got);
             }
-            Ok((_, backend, Err(e))) => failed.push(format!("{}: {e}", backend.label())),
+            Ok((_, backend, Err(e))) => {
+                answered += 1;
+                failed.push(format!("{}: {e}", backend.label()));
+            }
             Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
         }
         // pierwsze pobranie list potrafi potrwać, ale nie w nieskończoność
         if started.elapsed() > Duration::from_secs(90) {
+            break;
+        }
+        // przed ekranem z wyborem nie czekamy w nieskończoność na wolną sieć; bez pytania
+        // (`show == false` albo nie-terminal) czekamy na wszystkich, żeby wybór był powtarzalny
+        if wait == Wait::Patience && !hits.is_empty() && started.elapsed() > PATIENCE {
+            if answered < asked {
+                failed.push(format!("bez odpowiedzi w porę: {}", asked - answered));
+            }
             break;
         }
         if live {

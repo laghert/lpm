@@ -13,6 +13,11 @@ systemowe, `--system`). Dla kontenerów i AUR `Enter` pokazuje polecenie, ale ni
   w `~/.cache/lpm`, odświeżana po tygodniu; potrzebne `curl`, `zstd`, `gzip`, `sha256sum`)
 - **aur:** publiczne API `aur.archlinux.org` (przez `curl`)
 
+Szybkość: z katalogów Flatpaka lpm robi w `~/.cache/lpm` własny, mały indeks. Odpowiedzi AUR,
+Snapa i archlinux.org pamięta 10 minut. Stare listy pakietów służą dalej, a nowe pobiera w tle
+osobny proces. Pobrane pliki list zostają w `~/.cache/lpm/lists` (ok. 45 MB), żeby nie ściągać
+drugi raz tego, co się nie zmieniło.
+
 ```bash
 cargo run --release              # prawdziwe wyszukiwanie
 cargo run --release -- htop      # od razu z zapytaniem
@@ -22,6 +27,10 @@ cargo run --release -- --demo    # przykładowe dane, instalacje na niby
 Bez interfejsu:
 
 ```bash
+lpm search vlc         # wyniki z numerami, --all pokazuje wszystkie
+lpm info vlc           # wersje, rozmiar i skąd zainstalować
+lpm install 2          # numer z ostatniego wyszukiwania (ważny godzinę)
+lpm list               # programy; --all także biblioteki i zależności
 lpm install vlc        # albo -i; dodaj --nc (--no-confirm), żeby nie pytał
 lpm remove vlc         # -r
 lpm update             # -u  (flatpaki i system)

@@ -2,7 +2,9 @@
 //! Każde źródło działa w osobnym wątku i odsyła wyniki, gdy je ma.
 
 use crate::demo::{Package, Source, Variant};
+use crate::flathub;
 use crate::index;
+use crate::net;
 use crate::ubuntu;
 use std::process::Command;
 use std::sync::mpsc::Sender;
@@ -105,6 +107,24 @@ fn run(program: &str, args: &[&str]) -> Result<String, String> {
 }
 
 pub fn flatpak(query: &str) -> Result<Vec<Hit>, String> {
+    // własny indeks jest wielokrotnie szybszy; `flatpak search` zostaje na wypadek braku katalogów
+    if let Ok(apps) = flathub::load()
+        && !apps.is_empty()
+    {
+        return Ok(flathub::search(&apps, query, LIMIT)
+            .into_iter()
+            .map(|a| {
+                let mut variant = Variant::new(Source::Flatpak, &a.id, &a.version, 0);
+                variant.remote = a.remote.clone();
+                Hit {
+                    name: a.name.clone(),
+                    summary: a.summary.clone(),
+                    popularity: 0.0,
+                    variant,
+                }
+            })
+            .collect());
+    }
     let out = run(
         "flatpak",
         &[
@@ -153,18 +173,25 @@ fn percent_encode(s: &str) -> String {
 }
 
 fn curl(url: &str) -> Result<String, String> {
-    run(
-        "curl",
-        &[
+    fetch(url, &[])
+}
+
+/// Odpowiedź wyszukiwarki; to samo pytanie przez kilka minut nie idzie drugi raz do sieci.
+fn fetch(url: &str, headers: &[&str]) -> Result<String, String> {
+    net::cached(&net::responses()?, url, || {
+        let mut args = vec![
             "--silent",
             "--show-error",
+            "--compressed",
             "--max-time",
             "10",
             "--proto",
             "=https",
-            url,
-        ],
-    )
+        ];
+        headers.iter().for_each(|h| args.extend(["-H", *h]));
+        args.push(url);
+        run("curl", &args)
+    })
 }
 
 pub fn aur(query: &str) -> Result<Vec<Hit>, String> {
@@ -282,20 +309,7 @@ fn snap(query: &str) -> Result<Vec<Hit>, String> {
         "https://api.snapcraft.io/v2/snaps/find?q={}&fields=title,summary,version,confinement",
         percent_encode(query)
     );
-    let body = run(
-        "curl",
-        &[
-            "--silent",
-            "--show-error",
-            "--max-time",
-            "10",
-            "--proto",
-            "=https",
-            "-H",
-            "Snap-Device-Series: 16",
-            &url,
-        ],
-    )?;
+    let body = fetch(&url, &["Snap-Device-Series: 16"])?;
     parse_snap(&body)
 }
 

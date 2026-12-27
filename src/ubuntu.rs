@@ -2,8 +2,8 @@
 //! Pobierana przy pierwszym wyszukiwaniu, odświeżana po tygodniu.
 
 use crate::index::{self, Entry};
+use crate::net;
 use std::collections::BTreeMap;
-use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -13,6 +13,7 @@ const MIRROR: &str = "https://archive.ubuntu.com/ubuntu/dists";
 /// Aktualizacje po wydaniu, żeby nowsze wersje nadpisały starsze.
 const SUITES: [&str; 2] = ["resolute", "resolute-updates"];
 const PARTS: [&str; 2] = ["main", "universe"];
+const FILE: &str = "ubuntu-26.04.tsv";
 
 static LOADED: Mutex<Option<Arc<Vec<Entry>>>> = Mutex::new(None);
 
@@ -22,22 +23,30 @@ pub fn load() -> Result<Arc<Vec<Entry>>, String> {
         return Ok(entries.clone());
     }
     let dir = index::cache_dir()?;
-    let entries = Arc::new(index::cached(&dir.join("ubuntu-26.04.tsv"), || {
-        download(&dir)
-    })?);
+    let entries = Arc::new(index::cached(&dir.join(FILE), download)?);
     *loaded = Some(entries.clone());
     Ok(entries)
 }
 
 /// Po `lpm refresh`: pobiera od nowa, jeśli listy już kiedyś używano.
 pub fn refresh() -> Result<(), String> {
-    let file = index::cache_dir()?.join("ubuntu-26.04.tsv");
+    let file = index::cache_dir()?.join(FILE);
     if file.exists() {
-        fs::remove_file(&file).map_err(|e| e.to_string())?;
+        index::save(&file, &download()?)?;
         *LOADED.lock().map_err(|_| "indeks uszkodzony")? = None;
-        load()?;
     }
     Ok(())
+}
+
+/// W tle: tylko gdy lista jest i się zestarzała.
+pub fn refresh_stale(dir: &Path) {
+    let file = dir.join(FILE);
+    if file.exists()
+        && !index::is_fresh(&file)
+        && let Ok(entries) = download()
+    {
+        let _ = index::save(&file, &entries);
+    }
 }
 
 /// Suma SHA-256 pliku z `Release`.
@@ -55,39 +64,39 @@ fn checksum<'a>(release: &'a str, path: &str) -> Option<&'a str> {
         })
 }
 
-fn download(dir: &Path) -> Result<Vec<Entry>, String> {
+fn download() -> Result<Vec<Entry>, String> {
+    type Job = Box<dyn FnOnce() -> Result<Vec<std::path::PathBuf>, String> + Send>;
+    let jobs: Vec<Job> = SUITES
+        .iter()
+        .map(|&suite| {
+            Box::new(move || {
+                let release = index::output(index::curl().arg(format!("{MIRROR}/{suite}/Release")))?;
+                let release = String::from_utf8_lossy(&release);
+                type Part = Box<dyn FnOnce() -> Result<std::path::PathBuf, String> + Send>;
+                let parts: Vec<Part> = PARTS
+                    .iter()
+                    .map(|part| {
+                        let path = format!("{part}/binary-amd64/Packages.gz");
+                        let sum = checksum(&release, &path).map(str::to_string);
+                        Box::new(move || {
+                            let sum = sum.ok_or("nieznany format pliku Release")?;
+                            net::fetch_checked(&format!("{MIRROR}/{suite}/{path}"), &sum)
+                        }) as Part
+                    })
+                    .collect();
+                net::together(parts)
+            }) as Job
+        })
+        .collect();
     let mut packages = BTreeMap::new();
-    for suite in SUITES {
-        let release = index::output(index::curl().arg(format!("{MIRROR}/{suite}/Release")))?;
-        let release = String::from_utf8_lossy(&release);
-        for part in PARTS {
-            let path = format!("{part}/binary-amd64/Packages.gz");
-            let sum = checksum(&release, &path).ok_or("nieznany format pliku Release")?;
-            let file = dir.join(format!("ubuntu-{}.part", std::process::id()));
-            let result = fetch(
-                &format!("{MIRROR}/{suite}/{path}"),
-                sum,
-                &file,
-                &mut packages,
-            );
-            let _ = fs::remove_file(&file);
-            result?;
-        }
+    // w kolejności z `SUITES`: późniejsze nadpisują wcześniejsze
+    for file in net::together(jobs)?.into_iter().flatten() {
+        read_packed(&file, &mut packages)?;
     }
     Ok(packages.into_values().collect())
 }
 
-fn fetch(
-    url: &str,
-    sum: &str,
-    file: &Path,
-    packages: &mut BTreeMap<String, Entry>,
-) -> Result<(), String> {
-    index::output(index::curl().arg("--output").arg(file).arg(url))?;
-    let actual = index::output(Command::new("sha256sum").arg(file))?;
-    if !String::from_utf8_lossy(&actual).starts_with(sum) {
-        return Err("suma kontrolna listy pakietów się nie zgadza".into());
-    }
+fn read_packed(file: &Path, packages: &mut BTreeMap<String, Entry>) -> Result<(), String> {
     let mut child = Command::new("gzip")
         .args(["-dcq", "--"])
         .arg(file)
