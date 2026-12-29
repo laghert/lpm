@@ -158,7 +158,17 @@ pub fn plan_file(path: &str) -> Result<Value, String> {
     let paths = RegistryPaths::current().ok_or("brak katalogu domowego")?;
     let resolved = pkgfile::resolve_container(kind, pkgfile::container_exists);
     let container_name = resolved.as_ref().map(|(n, _)| n.clone());
-    let description = pkgfile::describe(kind, path);
+    let mut description = pkgfile::describe(kind, path);
+    let (mut icon, mut replaces) = (None, None);
+    if kind == FileKind::AppImage {
+        let source = std::path::Path::new(path);
+        let peek = crate::squash::peek(source, &paths.home.join(".cache/lpm/appimage"));
+        icon = peek.icon.map(|p| p.display().to_string());
+        description = peek.name.or(description);
+        if let Some(stem) = source.file_stem().and_then(|s| s.to_str()) {
+            replaces = crate::appimage::older(&paths.home.join("Applications"), stem).pop();
+        }
+    }
     let tasks = if std::path::Path::new(path).is_file() {
         pkgfile::layout(&paths, kind, path, resolved)
             .map(|p| p.tasks)
@@ -186,6 +196,8 @@ pub fn plan_file(path: &str) -> Result<Value, String> {
         "kind": kind.short_id(),
         "label": kind.label(),
         "description": description,
+        "icon": icon,
+        "replaces": replaces,
         "container": container_name,
         "commands": commands,
         "warning": warning,

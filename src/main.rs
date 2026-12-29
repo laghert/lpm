@@ -17,6 +17,7 @@ mod pkgfile;
 mod registry;
 mod scan;
 mod search;
+mod squash;
 mod show;
 mod system;
 mod term;

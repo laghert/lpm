@@ -647,6 +647,22 @@ pub fn record(
             rec.desktop_files = created.iter().map(|c| c.desktop.clone()).collect();
         }
     }
+    if done.kind == FileKind::AppImage {
+        for old in crate::appimage::retire(&paths.home, &file_stem) {
+            let gone = format!("appimage-{old}");
+            // wpisy z czasów Amethysta mają inne nazwy niż te z `retire`
+            for a in reg.apps.iter().filter(|a| a.id == gone) {
+                for desktop in &a.desktop_files {
+                    if !rec.desktop_files.contains(desktop)
+                        && Path::new(desktop).starts_with(paths.applications())
+                    {
+                        let _ = std::fs::remove_file(desktop);
+                    }
+                }
+            }
+            reg.apps.retain(|a| a.id != gone);
+        }
+    }
     reg.put(rec.clone());
     reg.save(&paths.apps_json())?;
     Ok(rec)

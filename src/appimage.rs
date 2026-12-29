@@ -88,6 +88,72 @@ pub fn short_name(id: &str) -> String {
     lower[..end].to_string()
 }
 
+/// Starsze wersje tego samego programu w `~/Applications`: ta sama nazwa bez numeru wersji.
+pub fn older(apps: &Path, stem: &str) -> Vec<String> {
+    let name = short_name(stem);
+    let mut found: Vec<String> = fs::read_dir(apps)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let file = e.file_name();
+            file.to_str()?.strip_suffix(".AppImage").map(str::to_string)
+        })
+        .filter(|other| other != stem && short_name(other) == name)
+        .collect();
+    found.sort();
+    found
+}
+
+/// Odkłada plik do kosza, skąd można go odzyskać.
+fn trash(file: &Path, home: &Path) -> std::io::Result<()> {
+    let base = home.join(".local/share/Trash");
+    fs::create_dir_all(base.join("files"))?;
+    fs::create_dir_all(base.join("info"))?;
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let free = (1..)
+        .map(|n| if n == 1 { name.to_string() } else { format!("{n}-{name}") })
+        .find(|n| !base.join("files").join(n).exists())
+        .unwrap_or_default();
+    let encoded: String = file
+        .display()
+        .to_string()
+        .bytes()
+        .map(|b| match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'/' | b'.' | b'-' | b'_' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    let date = Command::new("date")
+        .arg("+%Y-%m-%dT%H:%M:%S")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    fs::write(
+        base.join("info").join(format!("{free}.trashinfo")),
+        format!("[Trash Info]\nPath={encoded}\nDeletionDate={date}\n"),
+    )?;
+    fs::rename(file, base.join("files").join(free))
+}
+
+/// Usuwa starsze wersje: plik do kosza, wpis z menu i ikony znikają. Zwraca ich identyfikatory.
+pub fn retire(home: &Path, stem: &str) -> Vec<String> {
+    let paths = Paths::under(home);
+    older(&paths.apps, stem)
+        .into_iter()
+        .filter(|old| trash(&paths.file(old), home).is_ok())
+        .inspect(|old| {
+            let _ = fs::remove_file(paths.entry(old));
+            for ext in ["svg", "png"] {
+                let _ = fs::remove_file(paths.icons.join(old).with_extension(ext));
+            }
+        })
+        .collect()
+}
+
 /// Co AppImage mówi o sobie w swoim pliku `.desktop`.
 #[derive(Default)]
 struct Info {
@@ -200,6 +266,10 @@ pub fn install(source: &Path, paths: &Paths) -> Result<(String, String), String>
         info.terminal,
     );
     fs::write(paths.entry(&id), entry).map_err(|e| e.to_string())?;
+    // `apps` to zawsze `HOME/Applications`
+    if let Some(home) = paths.apps.parent() {
+        retire(home, &id);
+    }
     Ok((id, name))
 }
 
@@ -236,6 +306,20 @@ pub fn installed() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_version_replaces_the_old_one() {
+        let home = std::env::temp_dir().join(format!("lpm-ai-new-{}", std::process::id()));
+        let paths = Paths::under(&home);
+        fs::create_dir_all(&paths.apps).unwrap();
+        for name in ["Tool-1.0", "Tool-2.0", "Toolbox-1.0"] {
+            fs::write(paths.file(name), name).unwrap();
+        }
+        assert_eq!(retire(&home, "Tool-2.0"), ["Tool-1.0"]);
+        assert!(paths.file("Tool-2.0").exists() && paths.file("Toolbox-1.0").exists());
+        assert!(home.join(".local/share/Trash/files/Tool-1.0.AppImage").exists());
+        fs::remove_dir_all(&home).unwrap();
+    }
 
     #[test]
     fn names_from_files() {

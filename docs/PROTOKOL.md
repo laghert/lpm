@@ -130,6 +130,9 @@ Odpowiedź:
 
 ### Plik (`.deb`, `.rpm`, `.pkg.tar.zst`, `.pkg.tar.xz`, `.AppImage`, `.exe`, `.msi`, `.flatpakref`)
 
+Dla AppImage plan ma też `icon` (ścieżka do ikony wyjętej bez uruchamiania pliku) i `replaces`
+(starsza wersja, która po instalacji trafi do kosza). Oba pola bywają `null`.
+
 ```bash
 lpm plan install /home/user/Pobrane/app.deb
 ```
