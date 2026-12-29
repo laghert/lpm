@@ -416,7 +416,19 @@ pub fn list(env: &Env, filter: &str, all: bool) -> Result<(), String> {
     Ok(())
 }
 
-const HELP: [(&str, &[(&str, &str)]); 4] = [
+const HELP: [(&str, &[(&str, &str)]); 5] = [
+    (
+        "Porządki i powroty",
+        &[
+            ("lpm history", "co i kiedy instalowano i usuwano"),
+            ("lpm undo", "cofnij ostatnią instalację albo usunięcie"),
+            ("lpm hold [NAZWA]", "nie aktualizuj (Flatpak, pacman); unhold przywraca"),
+            ("lpm export [PLIK]", "lista programów; import PLIK je instaluje"),
+            ("lpm clean", "nieużywane środowiska i pamięć podręczna"),
+            ("lpm rollback", "poprzednia wersja systemu (rpm-ostree)"),
+            ("lpm completions POWŁOKA", "uzupełnianie dla bash, zsh, fish"),
+        ],
+    ),
     (
         "Szukanie",
         &[
