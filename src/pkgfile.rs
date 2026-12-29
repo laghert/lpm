@@ -598,11 +598,23 @@ pub fn record(
                 .join(format!("lpm-appimage-{file_stem}.desktop"));
             std::fs::create_dir_all(paths.applications()).map_err(|e| e.to_string())?;
             let exec = done.source.replace('\\', "\\\\").replace('"', "\\\"");
-            if let Some(name) = marker("LPM_NAME=", "AMETHYST_NAME=").pop() {
+            // gdy program nie dał się uruchomić, to samo czytamy wprost z pliku
+            let peek = crate::squash::peek(
+                Path::new(&done.source),
+                &paths.home.join(".cache/lpm/appimage"),
+            );
+            if let Some(name) = marker("LPM_NAME=", "AMETHYST_NAME=").pop().or(peek.name) {
                 rec.name = name.chars().filter(|c| !c.is_control()).take(80).collect();
             }
             let icon = marker("LPM_ICON=", "AMETHYST_ICON=")
                 .pop()
+                .or_else(|| {
+                    let from = peek.icon?;
+                    let to = paths.icons().join(safe_name(Path::new(&done.source)));
+                    std::fs::create_dir_all(paths.icons()).ok()?;
+                    std::fs::copy(from, &to).ok()?;
+                    Some(to.display().to_string())
+                })
                 .unwrap_or_else(|| "application-x-executable".into());
             let terminal = !marker("LPM_TERMINAL=", "AMETHYST_TERMINAL=").is_empty();
             std::fs::write(

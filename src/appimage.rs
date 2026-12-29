@@ -147,8 +147,9 @@ pub fn retire(home: &Path, stem: &str) -> Vec<String> {
         .filter(|old| trash(&paths.file(old), home).is_ok())
         .inspect(|old| {
             let _ = fs::remove_file(paths.entry(old));
-            for ext in ["svg", "png"] {
-                let _ = fs::remove_file(paths.icons.join(old).with_extension(ext));
+            // nie `with_extension`: numer wersji w nazwie ma kropki
+            for ext in ["svg", "png", "AppImage"] {
+                let _ = fs::remove_file(paths.icons.join(format!("{old}.{ext}")));
             }
         })
         .collect()
