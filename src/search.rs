@@ -493,7 +493,7 @@ mod tests {
     }
 
     #[test]
-    fn same_name_merges_with_system_first() {
+    fn same_name_merges_with_flatpak_first() {
         let mut packages = Vec::new();
         let hit = |source| Hit {
             name: "VLC".into(),
@@ -501,10 +501,10 @@ mod tests {
             popularity: 0.0,
             variant: Variant::new(source, "vlc", "1", 0),
         };
-        merge(&mut packages, vec![hit(Source::Flatpak)]);
         merge(&mut packages, vec![hit(Source::Ostree)]);
+        merge(&mut packages, vec![hit(Source::Flatpak)]);
         assert_eq!(packages.len(), 1);
-        assert_eq!(packages[0].variants[0].source, Source::Ostree);
+        assert_eq!(packages[0].variants[0].source, Source::Flatpak);
     }
 
     #[test]

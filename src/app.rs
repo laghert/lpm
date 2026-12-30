@@ -1206,11 +1206,11 @@ mod tests {
     }
 
     #[test]
-    fn system_first_then_flatpak() {
+    fn flatpak_first_then_system() {
         let app = App::new("steam");
         let steam = app.current().unwrap();
-        assert_eq!(steam.variants[0].source, Source::Ostree);
-        assert_eq!(steam.variants[1].source, Source::Flatpak);
+        assert_eq!(steam.variants[0].source, Source::Flatpak);
+        assert!(steam.variants.iter().any(|v| v.source == Source::Ostree));
     }
 
     #[test]
@@ -1228,7 +1228,7 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.primary(), Some(Primary::Busy));
         finish(&mut app);
-        assert_eq!(app.current().unwrap().installed, Some(Source::Ostree));
+        assert_eq!(app.current().unwrap().installed, Some(Source::Flatpak));
         assert_eq!(app.primary(), Some(Primary::Launch));
         press(&mut app, KeyCode::Delete);
         press(&mut app, KeyCode::Enter);

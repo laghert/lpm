@@ -2,14 +2,16 @@
 //! Nic stąd nie jest wykonywane.
 
 /// Kolejność wariantów to priorytet: pierwsze dostępne źródło jest domyślne.
+/// System (`Ostree`) i `Aur` są na końcu: pierwszy może zablokować aktualizacje OS,
+/// drugi to skrypty spoza oficjalnych repozytoriów.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Source {
-    Ostree,
     Flatpak,
     Snap,
+    Arch,
     Deb,
     Rpm,
-    Arch,
+    Ostree,
     Aur,
     AppImage,
     Windows,
