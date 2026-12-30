@@ -964,8 +964,13 @@ pub fn update_steps(env: &Env, gui: bool, only_programs: bool) -> (Vec<Step>, Op
     // Wszystkie używane kontenery z jednego rejestru (w tym `amethyst-*` i `lpm-*`).
     if env.distrobox {
         let reg = registry::load_default().unwrap_or_default();
-        for cname in reg.used_containers() {
-            steps.push(words(&["distrobox", "upgrade", &cname]));
+        let used = reg.used_containers();
+        if only_programs && !used.is_empty() {
+            steps.extend(crate::containers::install_steps(&used));
+        } else {
+            for cname in used {
+                steps.push(words(&["distrobox", "upgrade", &cname]));
+            }
         }
     }
     (steps, system_step)
@@ -988,6 +993,28 @@ fn update(
     if !json_mode {
         step("Aktualizacja wszystkiego");
         confirm(&steps, "Zaktualizować?", no_confirm)?;
+    }
+    if env.distrobox && only_programs {
+        let reg = registry::load_default().unwrap_or_default();
+        let used = reg.used_containers();
+        if !used.is_empty() {
+            if !json_mode {
+                note(&format!("Pobieram metadane i pakiety równolegle ({} kontenerów)…", used.len()));
+            }
+            for (cname, res) in crate::containers::prefetch_parallel(&used) {
+                if let Err(err) = res
+                    && !json_mode
+                {
+                    term::warn(&format!("Prefetch {cname}: {err}"));
+                }
+                if crate::nvidia::has_nvidia_device()
+                    && let Some(msg) = crate::nvidia::warning_message(&cname, &crate::nvidia::check_container(&cname))
+                    && !json_mode
+                {
+                    term::warn(&msg);
+                }
+            }
+        }
     }
     // Błąd jednego źródła nie zatrzymuje pozostałych.
     let mut failed = Vec::new();
@@ -1151,6 +1178,14 @@ pub fn run(args: Args) -> Result<i32, String> {
                             rule.method,
                             rule.why
                         );
+                    }
+                    if let Some(compat) = crate::compat::check(n) {
+                        let extra = compat
+                            .suggestion
+                            .as_deref()
+                            .map(|s| format!(" (np. Flatpak: {s})"))
+                            .unwrap_or_default();
+                        term::warn(&format!("{}{extra}", compat.message));
                     }
                 }
             }

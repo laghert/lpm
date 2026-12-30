@@ -149,7 +149,7 @@ fn task(title: &str, argv: &[&str]) -> Task {
 pub fn setup_with_container(kind: FileKind, container: Option<(&str, &str)>) -> Vec<Task> {
     if let Some((name, image)) = container {
         let script = r#"podman container exists "$1" || {
-  nvidia=; [ -e /dev/nvidiactl ] && nvidia=--nvidia
+  nvidia=; { [ -e /dev/nvidia0 ] || [ -e /dev/nvidiactl ]; } && nvidia=--nvidia
   distrobox create --yes --no-entry $nvidia --name "$1" --image "$2"
 }"#;
         return vec![
