@@ -15,6 +15,7 @@ mod net;
 mod pick;
 mod pkgfile;
 mod registry;
+mod routing;
 mod scan;
 mod search;
 mod squash;

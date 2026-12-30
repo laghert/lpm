@@ -31,6 +31,7 @@ pub enum Cmd {
     Update,
     Refresh,
     Migrate,
+    Routing,
     Version,
     Help,
     /// `search NAZWA --json`
@@ -64,9 +65,9 @@ pub struct Args {
     pub containers: bool,
 }
 
-const COMMANDS: [&str; 13] = [
+const COMMANDS: [&str; 14] = [
     "install", "remove", "run", "list", "update", "refresh", "search", "plan", "aur", "setup",
-    "migrate", "info", "help",
+    "migrate", "routing", "info", "help",
 ];
 const OPTIONS: [&str; 10] = [
     "--no-confirm",
@@ -219,7 +220,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             // literówka w przełączniku nie może po cichu zmienić znaczenia polecenia
             a if a.starts_with('-') => return Err(unknown_option(a)),
             a @ ("install" | "remove" | "run" | "list" | "update" | "refresh" | "search"
-            | "plan" | "aur" | "setup" | "migrate" | "info")
+            | "plan" | "aur" | "setup" | "migrate" | "routing" | "info")
                 if command.is_none() && words.is_empty() =>
             {
                 a
@@ -275,6 +276,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             _ => return Err("użycie: lpm setup deb|rpm|arch|aur|windows".into()),
         },
         Some("migrate") => no_extra(Cmd::Migrate)?,
+        Some("routing") => no_extra(Cmd::Routing)?,
         Some("help") => Cmd::Help,
         Some("version") => Cmd::Version,
         Some("list") => Cmd::List(words.join(" "), all),
@@ -1139,6 +1141,19 @@ pub fn run(args: Args) -> Result<i32, String> {
             }
         }
         Cmd::Install(names) => {
+            if !how.json {
+                for n in &names {
+                    if let Some(rule) = crate::routing::recommend(n) {
+                        println!(
+                            "{} {} -> {} ({})",
+                            paint("1;38;2;96;165;250", "ℹ"),
+                            rule.name,
+                            rule.method,
+                            rule.why
+                        );
+                    }
+                }
+            }
             let env = Env::detect();
             // numery czytamy przed instalacją: wszystkie z tego samego wyszukiwania
             names
@@ -1227,6 +1242,10 @@ pub fn run(args: Args) -> Result<i32, String> {
         Cmd::Refresh => refresh(&Env::detect()).map(|()| 0),
         Cmd::Version => {
             term::out(concat!("lpm ", env!("CARGO_PKG_VERSION")));
+            Ok(0)
+        }
+        Cmd::Routing => {
+            crate::routing::print_table();
             Ok(0)
         }
         Cmd::Help => {
