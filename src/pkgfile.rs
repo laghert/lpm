@@ -93,7 +93,8 @@ impl FileKind {
     /// toolboxowych są dużo mniejsze, a czego brakuje, doinstaluje Distrobox.
     pub fn default_container(self) -> Option<(&'static str, &'static str)> {
         match self {
-            Self::Deb => Some(("lpm-deb", "docker.io/library/debian:13")),
+            // Musi zgadzać się z indeksem w `ubuntu.rs` (Ubuntu 26.04 resolute).
+            Self::Deb => Some(("lpm-deb", "docker.io/library/ubuntu:26.04")),
             Self::Rpm => Some(("lpm-rpm", "registry.fedoraproject.org/fedora:45")),
             Self::Aur | Self::Arch => Some(("lpm-arch", "docker.io/library/archlinux:latest")),
             _ => None,
@@ -271,6 +272,7 @@ sudo pacman -U --noconfirm "$1""#,
             r#"set -e
 pkg=$1
 if ! command -v paru >/dev/null; then
+  sudo pacman -Sy --needed --noconfirm archlinux-keyring
   sudo pacman -Syu --needed --noconfirm base-devel git
   dir=$(mktemp -d)
   git clone --depth 1 https://aur.archlinux.org/paru-bin.git "$dir/paru"
@@ -815,7 +817,7 @@ mod tests {
             &p,
             FileKind::Deb,
             &src.display().to_string(),
-            Some(("lpm-deb".into(), "docker.io/library/debian:13")),
+            Some(("lpm-deb".into(), "docker.io/library/ubuntu:26.04")),
         )
         .unwrap();
         let argv = &prep.tasks.last().unwrap().argv;
