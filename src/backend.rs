@@ -90,8 +90,8 @@ impl Env {
                 "potrzebny distrobox (albo system na Archu)",
             ),
             Source::Aur => (
-                self.arch && self.aur_helper.is_some(),
-                "do AUR potrzebny jest system na Archu z paru albo yay",
+                (self.arch && self.aur_helper.is_some()) || self.distrobox,
+                "do AUR potrzebny jest distrobox (albo system na Archu z paru albo yay)",
             ),
             Source::Deb | Source::Rpm => (self.distrobox, "potrzebny distrobox i podman"),
             Source::AppImage => (true, ""),
@@ -106,7 +106,7 @@ pub fn container(source: Source) -> Option<(String, &'static str)> {
     let kind = match source {
         Source::Deb => crate::pkgfile::FileKind::Deb,
         Source::Rpm => crate::pkgfile::FileKind::Rpm,
-        Source::Arch => crate::pkgfile::FileKind::Arch,
+        Source::Arch | Source::Aur => crate::pkgfile::FileKind::Arch,
         _ => return None,
     };
     crate::pkgfile::resolve_container(kind, exists)
@@ -151,8 +151,10 @@ pub fn install(env: &Env, variant: &Variant) -> Result<Vec<Step>, String> {
         }
         Source::Snap => vec![step(&["sudo", "snap", "install", id])],
         Source::Arch if env.arch => vec![step(&["sudo", "pacman", "-S", "--needed", id])],
-        Source::Aur => vec![step(&[env.aur_helper.ok_or("brak paru i yay")?, "-S", id])],
-        Source::Deb | Source::Rpm | Source::Arch => {
+        Source::Aur if env.arch && env.aur_helper.is_some() => {
+            vec![step(&[env.aur_helper.ok_or("brak paru i yay")?, "-S", id])]
+        }
+        Source::Deb | Source::Rpm | Source::Arch | Source::Aur => {
             let (name, image) = container(source).ok_or("brak kontenera")?;
             let mut steps = Vec::new();
             if !exists(&name) {
@@ -172,6 +174,10 @@ pub fn install(env: &Env, variant: &Variant) -> Result<Vec<Step>, String> {
                     steps.push(in_container(&name, &["sudo", "apt-get", "install", id]));
                 }
                 Source::Rpm => steps.push(in_container(&name, &["sudo", "dnf", "install", id])),
+                Source::Aur => {
+                    let script = crate::pkgfile::install_script(crate::pkgfile::FileKind::Aur);
+                    steps.push(in_container(&name, &["sh", "-c", &script, "sh", id]));
+                }
                 // częściowa aktualizacja psuje Archa, więc zawsze razem z -yu
                 _ => steps.push(in_container(
                     &name,
@@ -198,8 +204,7 @@ pub fn remove(env: &Env, source: Source, id: &str) -> Result<Vec<Step>, String> 
             args
         }
         Source::Snap => step(&["sudo", "snap", "remove", id]),
-        Source::Arch if env.arch => step(&["sudo", "pacman", "-Rs", id]),
-        Source::Aur => step(&["sudo", "pacman", "-Rs", id]),
+        Source::Arch | Source::Aur if env.arch => step(&["sudo", "pacman", "-Rs", id]),
         Source::Deb => {
             let name = container(Source::Deb)
                 .map_or_else(|| "lpm-deb".into(), |(n, _)| n);
@@ -210,7 +215,7 @@ pub fn remove(env: &Env, source: Source, id: &str) -> Result<Vec<Step>, String> 
                 .map_or_else(|| "lpm-rpm".into(), |(n, _)| n);
             in_container(&name, &["sudo", "dnf", "remove", id])
         }
-        Source::Arch => {
+        Source::Arch | Source::Aur => {
             let name = container(Source::Arch)
                 .map_or_else(|| "lpm-arch".into(), |(n, _)| n);
             in_container(&name, &["sudo", "pacman", "-Rs", id])
@@ -225,7 +230,7 @@ fn files(env: &Env, source: Source, id: &str) -> String {
     let listing = match source {
         Source::Ostree => output("rpm", &["-ql", id]),
         Source::Arch | Source::Aur if env.arch => output("pacman", &["-Qlq", id]),
-        Source::Arch => {
+        Source::Arch | Source::Aur => {
             let name = container(Source::Arch).map_or_else(|| "lpm-arch".into(), |(n, _)| n);
             output(
                 "distrobox",

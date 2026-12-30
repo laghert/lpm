@@ -245,7 +245,7 @@ if [ -z "$found" ]; then
 fi
 echo "LPM_PKG=$pkg""#;
 
-fn install_script(kind: FileKind) -> String {
+pub(crate) fn install_script(kind: FileKind) -> String {
     let (head, list) = match kind {
         FileKind::Deb => (
             r#"set -e
