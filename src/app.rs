@@ -256,6 +256,8 @@ pub struct App {
     pub source: usize,
     /// Strzałki przenoszą na listę: wtedy litery to skróty, a nie tekst wyszukiwania.
     pub list_focus: bool,
+    /// Czy pokazywać szczegółowy pasek etapu, % i zależności aktywnej instalacji (przełącznik: `p`).
+    pub show_job_details: bool,
     pub marked: Vec<Item>,
     pub modal: Modal,
     pub active: Option<Active>,
@@ -313,6 +315,7 @@ impl App {
             selected: 0,
             source: 0,
             list_focus: false,
+            show_job_details: true,
             marked: Vec::new(),
             modal: Modal::None,
             active: None,
@@ -1080,6 +1083,9 @@ impl App {
                 if let Some(active) = &self.active {
                     self.modal = Modal::Cancel(active.job.title());
                 }
+            }
+            KeyCode::Char('p') if self.list_focus || ctrl => {
+                self.show_job_details = !self.show_job_details;
             }
             KeyCode::Char('?') => self.modal = Modal::Help,
             KeyCode::Char('u') if self.list_focus => self.update_current(),

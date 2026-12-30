@@ -558,7 +558,59 @@ fn draw_details(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-/// Pasek kolejki: co trwa, co czeka, co zaznaczone.
+/// Wykrywa etap, przybliżony postęp (0..1) i linię z zależnościami na podstawie logu instalacji.
+fn job_telemetry(lines: &[String]) -> (&'static str, Option<f32>, Option<String>) {
+    let mut stage = "sprawdzanie";
+    let mut est: Option<f32> = None;
+    let mut deps: Option<String> = None;
+    for l in lines.iter().rev() {
+        let low = l.to_lowercase();
+        if deps.is_none()
+            && (low.contains("installing dependencies")
+                || low.contains("zależnośc")
+                || low.contains("dependency")
+                || low.contains("packages (")
+                || low.contains("layered:"))
+        {
+            deps = Some(l.trim().chars().take(72).collect());
+        }
+        if let Some(p) = crate::term::progress(l) {
+            if let Some(f) = crate::term::fraction(&p) {
+                let st = if low.contains("download") || low.contains("pobier") {
+                    "pobieranie"
+                } else if low.contains("unpack") || low.contains("rozpak") {
+                    "rozpakowywanie"
+                } else if low.contains("install") || low.contains("instal") {
+                    "instalowanie"
+                } else {
+                    "postęp"
+                };
+                return (st, Some(f), deps);
+            }
+        }
+        if est.is_none() {
+            if low.contains("regenerating rpmdb") || low.contains("apply-live") || low.contains("zastosow") {
+                stage = "finalizacja (rpmdb)";
+                est = Some(0.95);
+            } else if low.contains("sanitycheck") || low.contains("trigger") {
+                stage = "konfiguracja";
+                est = Some(0.86);
+            } else if low.contains("unpack") || low.contains("installing") || low.contains("instalow") || low.contains("rozpak") {
+                stage = "instalowanie";
+                est = Some(0.70);
+            } else if low.contains("download") || low.contains("fetching") || low.contains("pobier") {
+                stage = "pobieranie";
+                est = Some(0.45);
+            } else if low.contains("resolving") || low.contains("checking") || low.contains("sprawdz") || low.contains("wczytywanie") {
+                stage = "sprawdzanie";
+                est = Some(0.18);
+            }
+        }
+    }
+    (stage, est, deps)
+}
+
+/// Pasek kolejki: co trwa (etap, pasek postępu, %, zależności, `[p]` ukryj/pokaż), co czeka, co zaznaczone.
 fn draw_jobs(frame: &mut Frame, app: &App, area: Rect) {
     let waiting = match app.queue.len() {
         0 => String::new(),
@@ -566,37 +618,57 @@ fn draw_jobs(frame: &mut Frame, app: &App, area: Rect) {
     };
     let line = if let Some(active) = &app.active {
         let title = active.job.title();
-        let part = match &active.running {
-            Some(running) => running
-                .lines
-                .iter()
-                .rev()
-                .find_map(|l| crate::term::progress(l))
-                .and_then(|p| crate::term::fraction(&p)),
-            None => Some(active.percent as f32 / 100.0),
+        if !app.show_job_details {
+            let s = active
+                .running
+                .as_ref()
+                .map(|r| {
+                    let secs = r.started.elapsed().as_secs();
+                    format!(" {}:{:02}", secs / 60, secs % 60)
+                })
+                .unwrap_or_default();
+            let hidden = Line::from(vec![
+                Span::raw(format!(" {} ", spinner(app.tick))).fg(PINK),
+                Span::raw(title).bold(),
+                Span::raw(format!("{s}{waiting}  · [p] pokaż pasek")).fg(DIM),
+            ]);
+            frame.render_widget(hidden.style(Style::new().bg(CHIP)), area);
+            return;
+        }
+        let (stage, part, deps) = match &active.running {
+            Some(running) => job_telemetry(&running.lines),
+            None => ("demo", Some(active.percent as f32 / 100.0), None),
         };
         let mut spans = vec![
             Span::raw(format!(" {} ", spinner(app.tick))).fg(PINK),
             Span::raw(title).bold(),
-            Span::raw("  "),
+            Span::raw(format!(" · {stage} ")).fg(AMBER),
         ];
-        let used = Line::from(spans.clone()).width() + waiting.chars().count() + 14;
-        let width = (area.width as usize).saturating_sub(used).min(30) as u16;
+        let used = Line::from(spans.clone()).width() + waiting.chars().count() + 26;
+        let width = (area.width as usize).saturating_sub(used).min(24) as u16;
         if width >= 6 {
             spans.extend(match part {
                 Some(part) => bar(width, part).spans,
                 None => comet(width, app.tick).spans,
             });
         }
-        let elapsed = match (&active.running, part) {
-            (_, Some(part)) => format!(" {:>3}%", (part * 100.0) as u16),
+        let pct_time = match (&active.running, part) {
+            (Some(running), Some(part)) => {
+                let s = running.started.elapsed().as_secs();
+                format!(" {:>3}% · {}:{:02}", (part * 100.0) as u16, s / 60, s % 60)
+            }
+            (None, Some(part)) => format!(" {:>3}%", (part * 100.0) as u16),
             (Some(running), None) => {
                 let s = running.started.elapsed().as_secs();
                 format!(" {}:{:02}", s / 60, s % 60)
             }
             (None, None) => String::new(),
         };
-        spans.push(Span::raw(elapsed + &waiting).fg(DIM));
+        spans.push(Span::raw(pct_time).fg(DIM));
+        if let Some(d) = deps {
+            spans.push(Span::raw(format!("  · zal: {d}")).fg(DIM));
+        }
+        spans.push(Span::raw(format!("{waiting}  [p] ukryj")).fg(DIM));
         Line::from(spans)
     } else if !app.queue.is_empty() {
         Line::from(format!(" czeka na terminal{waiting}")).fg(AMBER)
