@@ -499,6 +499,10 @@ const HELP: [(&str, &[(&str, &str)]); 4] = [
                 "co masz zainstalowane; --all także reszta",
             ),
             ("lpm which NAZWA", "gdzie trafił program i jak go usunąć"),
+            (
+                "lpm appimage check",
+                "nowsze wersje AppImage; update, rollback, source",
+            ),
         ],
     ),
     (

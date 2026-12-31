@@ -41,6 +41,8 @@ pub enum Cmd {
     Info(String),
     /// Gdzie trafił zainstalowany program.
     Which(String),
+    /// `appimage check|update|source|rollback`
+    AppImage(Vec<String>),
     ListJson,
     /// `plan install|remove ID_OR_FILE [--from ŹRÓDŁO]`
     Plan {
@@ -67,9 +69,10 @@ pub struct Args {
     pub containers: bool,
 }
 
-const COMMANDS: [&str; 15] = [
+const COMMANDS: [&str; 16] = [
     "install", "remove", "run", "list", "update", "refresh", "search", "plan", "aur", "setup",
     "migrate", "routing", "info", "help", "which",
+    "appimage",
 ];
 const OPTIONS: [&str; 10] = [
     "--no-confirm",
@@ -222,7 +225,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             // literówka w przełączniku nie może po cichu zmienić znaczenia polecenia
             a if a.starts_with('-') => return Err(unknown_option(a)),
             a @ ("install" | "remove" | "run" | "list" | "update" | "refresh" | "search"
-            | "plan" | "aur" | "setup" | "migrate" | "routing" | "info" | "which")
+            | "plan" | "aur" | "setup" | "migrate" | "routing" | "info" | "which" | "appimage")
                 if command.is_none() && words.is_empty() =>
             {
                 a
@@ -259,6 +262,17 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             _ => return Err("użycie: lpm info NAZWA|NUMER".into()),
         },
         Some("search") if json => Cmd::SearchJson(words.join(" ")),
+        Some("appimage") => match words.as_slice() {
+            [what] if what == "check" || what == "update" => Cmd::AppImage(words.clone()),
+            [what, _] if what == "update" || what == "rollback" => Cmd::AppImage(words.clone()),
+            [what, _, _] if what == "source" => Cmd::AppImage(words.clone()),
+            _ => {
+                return Err(
+                    "użycie: lpm appimage check | update [NAZWA] | source NAZWA autor/repo | rollback NAZWA"
+                        .into(),
+                );
+            }
+        },
         Some("which") => match words.as_slice() {
             [name] => Cmd::Which(name.clone()),
             _ => return Err("użycie: lpm which NAZWA".into()),
@@ -1004,6 +1018,91 @@ pub fn update_all(env: &Env) -> Result<(), String> {
     update(env, true, false, false, false).map(|_| ())
 }
 
+fn appimage_command(words: &[String], json_mode: bool) -> Result<i32, String> {
+    use crate::appimage_update as updates;
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .ok_or("brak katalogu domowego")?;
+    let what = words.first().map_or("", String::as_str);
+    let wanted = words.get(1).map(|w| w.to_lowercase());
+    let named = |id: &str| {
+        wanted
+            .as_ref()
+            .is_none_or(|w| id.to_lowercase() == *w || crate::appimage::short_name(id) == *w)
+    };
+    let one = || {
+        crate::appimage::installed()
+            .into_iter()
+            .find(|id| named(id))
+            .ok_or_else(|| "nie ma takiego AppImage w ~/Applications".to_string())
+    };
+    match what {
+        "source" => {
+            let id = one()?;
+            updates::set_source(&home, &id, words.get(2).map_or("", String::as_str))?;
+            note(&format!("Zapamiętane źródło dla {id}."));
+            Ok(0)
+        }
+        "rollback" => {
+            let id = one()?;
+            updates::rollback(&home, &id)?;
+            step(&format!("Przywrócona poprzednia wersja: {id}"));
+            Ok(0)
+        }
+        "check" => {
+            let all = updates::check(&home);
+            if json_mode {
+                let apps: Vec<_> = all.iter().map(updates::Status::to_json).collect();
+                term::out(&json!({ "apps": apps }).to_string());
+                return Ok(0);
+            }
+            if all.is_empty() {
+                note("Nie masz AppImage w ~/Applications.");
+            }
+            for s in &all {
+                let state = match (&s.error, &s.available, &s.origin) {
+                    (Some(e), ..) => format!("błąd: {e}"),
+                    (_, Some(new), _) => format!("nowa wersja: {new}"),
+                    (_, None, Some(updates::Origin::GitHub { repo, .. })) if s.unsure => format!(
+                        "do potwierdzenia: lpm appimage source {} {repo}",
+                        s.name
+                    ),
+                    (_, None, Some(_)) => "aktualny".into(),
+                    _ => "brak źródła (lpm appimage source NAZWA autor/repo)".into(),
+                };
+                term::out(&format!("  {:<24} {state}", s.name));
+            }
+            Ok(0)
+        }
+        _ => {
+            let mut failed = 0;
+            for s in updates::check(&home)
+                .iter()
+                .filter(|s| named(&s.id) && s.available.is_some())
+            {
+                if json_mode {
+                    api::emit(json!({ "event": "start", "id": s.id, "name": s.name }));
+                } else {
+                    step(&format!("AppImage: {}", s.name));
+                }
+                let done = updates::apply(&home, s);
+                failed += i32::from(done.is_err());
+                if json_mode {
+                    api::emit(json!({
+                        "event": "done",
+                        "id": s.id,
+                        "ok": done.is_ok(),
+                        "error": done.err(),
+                    }));
+                } else if let Err(e) = done {
+                    term::warn(&format!("{}: {e}", s.name));
+                }
+            }
+            Ok(i32::from(failed > 0))
+        }
+    }
+}
+
 fn update(
     env: &Env,
     no_confirm: bool,
@@ -1249,6 +1348,7 @@ pub fn run(args: Args) -> Result<i32, String> {
         }
         Cmd::Info(name) => show::info(&Env::detect(), &name, from).map(|()| 0),
         Cmd::Which(name) => show::which(&Env::detect(), &name).map(|()| 0),
+        Cmd::AppImage(words) => appimage_command(&words, json),
         Cmd::Aur(name) => install_pkgfile(FileKind::Aur, &name, &how).map(|()| {
             crate::launchers::tidy();
             0
@@ -1314,6 +1414,10 @@ pub fn run(args: Args) -> Result<i32, String> {
         Cmd::Update => {
             let done = update(&Env::detect(), no_confirm, gui, json, containers);
             crate::launchers::tidy();
+            // Okno (Quartz) aktualizuje AppImage osobnym poleceniem i pokazuje je po swojemu.
+            if done.is_ok() && !json && !containers {
+                let _ = appimage_command(&["update".to_string()], false);
+            }
             done
         }
         Cmd::Refresh => refresh(&Env::detect()).map(|()| 0),

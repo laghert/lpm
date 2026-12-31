@@ -4,6 +4,7 @@
 mod api;
 mod app;
 mod appimage;
+mod appimage_update;
 mod backend;
 mod cli;
 mod compat;
