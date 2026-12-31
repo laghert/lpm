@@ -56,7 +56,7 @@ pub fn add(name: &str, source: Source, id: &str) -> Result<(), String> {
                 )
                 .map_or_else(|| "lpm-rpm".into(), |(n, _)| n),
             ),
-            Source::Arch if !crate::backend::Env::detect().arch => Some(
+            Source::Arch | Source::Aur if !crate::backend::Env::detect().arch => Some(
                 crate::pkgfile::resolve_container(
                     crate::pkgfile::FileKind::Arch,
                     crate::pkgfile::container_exists,

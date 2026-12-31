@@ -127,7 +127,7 @@ pub fn scan(env: &Env) -> Vec<Installed> {
                 i.explicit = true;
             }
             None if matches!(entry.source, Source::Deb | Source::Rpm)
-                || (entry.source == Source::Arch && !env.arch) =>
+                || (matches!(entry.source, Source::Arch | Source::Aur) && !env.arch) =>
             {
                 let mut i = item(entry.source, &entry.id, &entry.name, "", true);
                 i.ours = true;
