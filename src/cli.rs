@@ -4,13 +4,13 @@ use crate::api;
 use crate::appimage;
 use crate::backend::{self, Env, Step};
 use crate::demo::Source;
+use crate::pick;
 use crate::pkgfile::{self, FileKind};
 use crate::registry::{self, Registry, RegistryPaths};
 use crate::scan::{self, Installed};
 use crate::search;
 use crate::show;
 use crate::term::{self, note, paint, step};
-use crate::pick;
 use crate::{history, index, system, ubuntu, windows};
 use serde_json::json;
 use std::io::{BufRead, IsTerminal, Write};
@@ -39,6 +39,8 @@ pub enum Cmd {
     /// Nazwa i czy pokazać wszystko.
     Search(String, bool),
     Info(String),
+    /// Gdzie trafił zainstalowany program.
+    Which(String),
     ListJson,
     /// `plan install|remove ID_OR_FILE [--from ŹRÓDŁO]`
     Plan {
@@ -65,9 +67,9 @@ pub struct Args {
     pub containers: bool,
 }
 
-const COMMANDS: [&str; 14] = [
+const COMMANDS: [&str; 15] = [
     "install", "remove", "run", "list", "update", "refresh", "search", "plan", "aur", "setup",
-    "migrate", "routing", "info", "help",
+    "migrate", "routing", "info", "help", "which",
 ];
 const OPTIONS: [&str; 10] = [
     "--no-confirm",
@@ -220,7 +222,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             // literówka w przełączniku nie może po cichu zmienić znaczenia polecenia
             a if a.starts_with('-') => return Err(unknown_option(a)),
             a @ ("install" | "remove" | "run" | "list" | "update" | "refresh" | "search"
-            | "plan" | "aur" | "setup" | "migrate" | "routing" | "info")
+            | "plan" | "aur" | "setup" | "migrate" | "routing" | "info" | "which")
                 if command.is_none() && words.is_empty() =>
             {
                 a
@@ -257,6 +259,10 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             _ => return Err("użycie: lpm info NAZWA|NUMER".into()),
         },
         Some("search") if json => Cmd::SearchJson(words.join(" ")),
+        Some("which") => match words.as_slice() {
+            [name] => Cmd::Which(name.clone()),
+            _ => return Err("użycie: lpm which NAZWA".into()),
+        },
         Some("list") if json => no_extra(Cmd::ListJson)?,
         Some("plan") => match words.as_slice() {
             [what, id] if what == "install" || what == "remove" => Cmd::Plan {
@@ -271,7 +277,8 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
         },
         Some("setup") => match words.as_slice() {
             [kind] => Cmd::Setup(
-                FileKind::parse(kind).ok_or_else(|| format!("nieznany rodzaj środowiska: {kind}"))?,
+                FileKind::parse(kind)
+                    .ok_or_else(|| format!("nieznany rodzaj środowiska: {kind}"))?,
             ),
             _ => return Err("użycie: lpm setup deb|rpm|arch|aur|windows".into()),
         },
@@ -335,7 +342,10 @@ fn confirm(steps: &[Step], question: &str, no_confirm: bool) -> Result<(), Strin
     // przy --nc polecenia i tak wypisze samo uruchomienie
     if term::debug() && !no_confirm {
         for s in steps {
-            println!("{}", paint("38;2;166;74;203", &format!("$ {}", s.join(" "))));
+            println!(
+                "{}",
+                paint("38;2;166;74;203", &format!("$ {}", s.join(" ")))
+            );
         }
     }
     if no_confirm || yes(&ask(&format!("{question} [T/n]"))?) {
@@ -480,7 +490,9 @@ fn install_pkgfile(kind: FileKind, source: &str, how: &How) -> Result<(), String
             }
         }
         if kind == FileKind::AppImage {
-            note("instalacja uruchamia ten plik, żeby odczytać nazwę i ikonę; instaluj tylko zaufane");
+            note(
+                "instalacja uruchamia ten plik, żeby odczytać nazwę i ikonę; instaluj tylko zaufane",
+            );
         }
         if !how.no_confirm
             && !matches!(
@@ -531,7 +543,10 @@ fn install_one(env: &Env, name: &str, how: &How) -> Result<(), String> {
             if term::debug() {
                 note(&format!("{}: {}", i.source.label(), i.id));
             }
-            note(&format!("uruchom: lpm run {}", how.alias.as_deref().unwrap_or(name)));
+            note(&format!(
+                "uruchom: lpm run {}",
+                how.alias.as_deref().unwrap_or(name)
+            ));
         }
         return Ok(());
     }
@@ -604,7 +619,11 @@ fn install_one(env: &Env, name: &str, how: &How) -> Result<(), String> {
                 note("skrypt budowania przejrzysz, uruchamiając to samo z --debug");
             }
             // tu Enter nie wystarcza
-            if !no_confirm && !matches!(ask("Zainstalować? [t/N]")?.as_str(), "t" | "tak" | "y" | "yes")
+            if !no_confirm
+                && !matches!(
+                    ask("Zainstalować? [t/N]")?.as_str(),
+                    "t" | "tak" | "y" | "yes"
+                )
             {
                 return Err("anulowano".into());
             }
@@ -767,9 +786,10 @@ fn remove_one(env: &Env, name: &str, how: &How) -> Result<(), String> {
     let reg = registry::load_default().unwrap_or_default();
     let wanted = |source| from.is_none_or(|f| scan::family(f) == scan::family(source));
     // Po identyfikatorze z rejestru (zgodność z `amethyst remove ID`) trafienie jest jednoznaczne.
-    let by_id = reg.apps.iter().find(|r| {
-        (r.id == name || r.legacy_id.as_deref() == Some(name)) && wanted(r.source)
-    });
+    let by_id = reg
+        .apps
+        .iter()
+        .find(|r| (r.id == name || r.legacy_id.as_deref() == Some(name)) && wanted(r.source));
     // Po nazwie wybieramy spośród wszystkiego, co pasuje, a dopiero potem szukamy wpisu.
     let (record, entry) = match by_id {
         Some(rec) if managed(rec) => (Some(rec), None),
@@ -813,7 +833,10 @@ fn remove_one(env: &Env, name: &str, how: &How) -> Result<(), String> {
         let entries_gone = rec.source == Source::Windows && {
             windows::refresh(&paths);
             !rec.desktop_files.is_empty()
-                && rec.desktop_files.iter().all(|f| !std::path::Path::new(f).exists())
+                && rec
+                    .desktop_files
+                    .iter()
+                    .all(|f| !std::path::Path::new(f).exists())
         };
         let gone = rec.source != Source::Windows
             || entries_gone
@@ -999,7 +1022,10 @@ fn update(
         let used = reg.used_containers();
         if !used.is_empty() {
             if !json_mode {
-                note(&format!("Pobieram metadane i pakiety równolegle ({} kontenerów)…", used.len()));
+                note(&format!(
+                    "Pobieram metadane i pakiety równolegle ({} kontenerów)…",
+                    used.len()
+                ));
             }
             for (cname, res) in crate::containers::prefetch_parallel(&used) {
                 if let Err(err) = res
@@ -1008,7 +1034,10 @@ fn update(
                     term::warn(&format!("Prefetch {cname}: {err}"));
                 }
                 if crate::nvidia::has_nvidia_device()
-                    && let Some(msg) = crate::nvidia::warning_message(&cname, &crate::nvidia::check_container(&cname))
+                    && let Some(msg) = crate::nvidia::warning_message(
+                        &cname,
+                        &crate::nvidia::check_container(&cname),
+                    )
                     && !json_mode
                 {
                     term::warn(&msg);
@@ -1210,18 +1239,27 @@ pub fn run(args: Args) -> Result<i32, String> {
                         .iter()
                         .try_for_each(|(name, how)| install_one(&env, name, how))
                 })
-                .map(|()| 0)
+                .map(|()| {
+                    crate::launchers::tidy();
+                    0
+                })
         }
         Cmd::Search(query, all) => {
             show::search(&Env::detect(), query.trim(), from, all).map(|()| 0)
         }
         Cmd::Info(name) => show::info(&Env::detect(), &name, from).map(|()| 0),
-        Cmd::Aur(name) => install_pkgfile(FileKind::Aur, &name, &how).map(|()| 0),
+        Cmd::Which(name) => show::which(&Env::detect(), &name).map(|()| 0),
+        Cmd::Aur(name) => install_pkgfile(FileKind::Aur, &name, &how).map(|()| {
+            crate::launchers::tidy();
+            0
+        }),
         Cmd::Setup(kind) => {
             let tasks = pkgfile::setup(kind);
             if tasks.is_empty() {
                 if json {
-                    api::emit(json!({ "event": "done", "ok": true, "kind": kind.short_id(), "note": "nie wymaga przygotowania" }));
+                    api::emit(
+                        json!({ "event": "done", "ok": true, "kind": kind.short_id(), "note": "nie wymaga przygotowania" }),
+                    );
                 } else {
                     note("To środowisko nie wymaga dodatkowego przygotowania.");
                 }
@@ -1273,7 +1311,11 @@ pub fn run(args: Args) -> Result<i32, String> {
         }
         Cmd::Run(name, extra) => run_one(&Env::detect(), &name, &extra, from).map(|()| 0),
         Cmd::List(filter, all) => show::list(&Env::detect(), &filter, all).map(|()| 0),
-        Cmd::Update => update(&Env::detect(), no_confirm, gui, json, containers),
+        Cmd::Update => {
+            let done = update(&Env::detect(), no_confirm, gui, json, containers);
+            crate::launchers::tidy();
+            done
+        }
         Cmd::Refresh => refresh(&Env::detect()).map(|()| 0),
         Cmd::Version => {
             term::out(concat!("lpm ", env!("CARGO_PKG_VERSION")));
@@ -1372,10 +1414,21 @@ mod tests {
         assert!(p("instal vlc").unwrap_err().contains("lpm install"));
         assert!(p("updat").unwrap_err().contains("lpm update"));
         assert!(p("--jsno").unwrap_err().contains("--json"));
-        for name in ["steam", "helm", "vlc", "gimp", "visual studio", "obs studio", "heroic"] {
+        for name in [
+            "steam",
+            "helm",
+            "vlc",
+            "gimp",
+            "visual studio",
+            "obs studio",
+            "heroic",
+        ] {
             assert!(matches!(p(name).unwrap().cmd, Cmd::Tui { .. }), "{name}");
         }
-        assert_eq!(p("search vlc").unwrap().cmd, Cmd::Search("vlc".into(), false));
+        assert_eq!(
+            p("search vlc").unwrap().cmd,
+            Cmd::Search("vlc".into(), false)
+        );
         assert_eq!(p("info 2").unwrap().cmd, Cmd::Info("2".into()));
     }
 
@@ -1408,10 +1461,20 @@ mod tests {
             let a = p(line).unwrap();
             unconfirmed(&a.cmd, a.json, a.no_confirm)
         };
-        for line in ["remove x --json", "install x --json", "aur x --json", "update --json"] {
+        for line in [
+            "remove x --json",
+            "install x --json",
+            "aur x --json",
+            "update --json",
+        ] {
             assert!(refused(line), "{line}");
         }
-        for line in ["remove x --json --gui", "remove x --json --nc", "list --json", "remove x"] {
+        for line in [
+            "remove x --json --gui",
+            "remove x --json --nc",
+            "list --json",
+            "remove x",
+        ] {
             assert!(!refused(line), "{line}");
         }
     }
@@ -1424,7 +1487,14 @@ mod tests {
 
     #[test]
     fn system_install_does_not_stop_to_ask() {
-        let step = assume_yes(words(&["sudo", "rpm-ostree", "install", "--idempotent", "--apply-live", "cowsay"]));
+        let step = assume_yes(words(&[
+            "sudo",
+            "rpm-ostree",
+            "install",
+            "--idempotent",
+            "--apply-live",
+            "cowsay",
+        ]));
         assert_eq!(step.last().map(String::as_str), Some("--assumeyes"));
     }
 
@@ -1449,7 +1519,10 @@ mod tests {
         assert_eq!(p("setup rpm").unwrap().cmd, Cmd::Setup(FileKind::Rpm));
         assert_eq!(p("setup aur").unwrap().cmd, Cmd::Setup(FileKind::Aur));
         assert_eq!(p("setup arch").unwrap().cmd, Cmd::Setup(FileKind::Arch));
-        assert_eq!(p("setup windows").unwrap().cmd, Cmd::Setup(FileKind::Windows));
+        assert_eq!(
+            p("setup windows").unwrap().cmd,
+            Cmd::Setup(FileKind::Windows)
+        );
         assert_eq!(p("migrate").unwrap().cmd, Cmd::Migrate);
         let parsed = p("install /tmp/a.deb --gui --json").unwrap();
         assert!(parsed.gui && parsed.json && parsed.no_confirm);

@@ -13,6 +13,7 @@ mod flathub;
 mod history;
 mod index;
 mod install;
+mod launchers;
 mod net;
 mod nvidia;
 mod pick;
@@ -21,17 +22,15 @@ mod registry;
 mod routing;
 mod scan;
 mod search;
-mod squash;
 mod show;
+mod squash;
 mod system;
 mod term;
 mod ubuntu;
 mod ui;
 mod windows;
 
-use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind,
-};
+use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind};
 use std::io::IsTerminal;
 use std::time::Duration;
 

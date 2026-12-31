@@ -237,6 +237,71 @@ pub fn search(env: &Env, query: &str, from: Option<Source>, all: bool) -> Result
     Ok(())
 }
 
+/// `lpm which NAZWA`: gdzie trafił program i jak go usunąć. Niczego nie pobiera z sieci.
+pub fn which(env: &Env, name: &str) -> Result<(), String> {
+    let all = scan::scan(env);
+    let found = scan::matching(&all, name);
+    let registry = crate::registry::load_default().unwrap_or_default();
+    let row = |label: &str, value: &str| {
+        term::out(&format!("  {} {value}", paint(DIM, &column(label, 12))));
+    };
+    for i in &found {
+        term::out(&format!("\n{}", paint(PINK, &i.name)));
+        let record = registry.apps.iter().find(|r| {
+            r.package.eq_ignore_ascii_case(&i.id)
+                && scan::family(r.source) == scan::family(i.source)
+                || r.id.eq_ignore_ascii_case(&format!("appimage-{}", i.id))
+        });
+        let container = record.and_then(|r| r.container.as_deref());
+        let place = match (i.source, container) {
+            (_, Some(c)) => format!("kontener {c}"),
+            (Source::Flatpak, _) => "Flatpak (Sklep)".to_string(),
+            (Source::AppImage, _) => "plik AppImage w ~/Applications".to_string(),
+            (Source::Ostree, _) => "warstwa systemu (rpm-ostree)".to_string(),
+            (Source::Snap, _) => "Snap".to_string(),
+            (Source::Deb, _) => "kontener lpm-deb".to_string(),
+            (Source::Rpm, _) => "kontener lpm-rpm".to_string(),
+            (Source::Arch | Source::Aur, _) if !env.arch => "kontener lpm-arch".to_string(),
+            _ => "system".to_string(),
+        };
+        row("gdzie", &place);
+        row("pakiet", &i.id);
+        if !i.version.is_empty() {
+            row("wersja", &i.version);
+        }
+        if let Some(r) = record {
+            for file in &r.desktop_files {
+                row("w menu", file);
+            }
+            if !r.bins.is_empty() {
+                row("polecenia", &r.commands());
+            }
+        }
+        row("usuwanie", &format!("lpm remove {}", i.id));
+    }
+    // Nie z żadnego menedżera: może to program wbudowany w system.
+    if found.is_empty() {
+        let path = std::env::var_os("PATH")
+            .and_then(|p| {
+                std::env::split_paths(&p)
+                    .map(|d| d.join(name))
+                    .find(|f| f.is_file())
+            })
+            .ok_or_else(|| {
+                format!("nie ma zainstalowanego „{name}” (szukanie: lpm search {name})")
+            })?;
+        term::out(&format!("\n{}", paint(PINK, name)));
+        let place = if path.starts_with("/usr") {
+            "wbudowany w system (aktualizuje się razem z nim)"
+        } else {
+            "plik w Twoim katalogu"
+        };
+        row("gdzie", place);
+        row("plik", &path.display().to_string());
+    }
+    Ok(())
+}
+
 pub fn info(env: &Env, query: &str, from: Option<Source>) -> Result<(), String> {
     let (query, from) = match query.parse::<usize>() {
         Ok(n) => {
@@ -433,6 +498,7 @@ const HELP: [(&str, &[(&str, &str)]); 4] = [
                 "lpm list [NAZWA]",
                 "co masz zainstalowane; --all także reszta",
             ),
+            ("lpm which NAZWA", "gdzie trafił program i jak go usunąć"),
         ],
     ),
     (
