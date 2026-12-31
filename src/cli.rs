@@ -1202,6 +1202,24 @@ fn update(
         }
         summary.push((label, failed.len() == before));
     }
+    // AppImage z ~/Applications: to samo polecenie obsługuje terminal, Amethyst i Quartz.
+    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+        use crate::appimage_update as updates;
+        for app in updates::check(&home)
+            .iter()
+            .filter(|s| s.available.is_some())
+        {
+            let label = format!("Aktualizuję {}", app.name);
+            if json_mode {
+                api::emit(json!({ "event": "step", "title": label, "index": total, "total": total }));
+            } else {
+                step(&label);
+            }
+            if let Err(e) = updates::apply(&home, app) {
+                failed.push(format!("{}: {e}", app.name));
+            }
+        }
+    }
     if !json_mode && total > 1 {
         term::out("");
         for (label, ok) in &summary {
@@ -1414,10 +1432,6 @@ pub fn run(args: Args) -> Result<i32, String> {
         Cmd::Update => {
             let done = update(&Env::detect(), no_confirm, gui, json, containers);
             crate::launchers::tidy();
-            // Okno (Quartz) aktualizuje AppImage osobnym poleceniem i pokazuje je po swojemu.
-            if done.is_ok() && !json && !containers {
-                let _ = appimage_command(&["update".to_string()], false);
-            }
             done
         }
         Cmd::Refresh => refresh(&Env::detect()).map(|()| 0),
