@@ -34,7 +34,7 @@ pub fn add(name: &str, source: Source, id: &str) -> Result<(), String> {
     let _ = registry::migrate(&paths);
     let mut reg = Registry::load_raw(&paths.apps_json())?;
     let clean_name = name.replace(['\t', '\n'], " ");
-    let rec = Record {
+    let mut rec = Record {
         id: format!("{}-{id}", registry::kind_label(source)),
         name: clean_name,
         source,
@@ -67,7 +67,31 @@ pub fn add(name: &str, source: Source, id: &str) -> Result<(), String> {
         },
         legacy_id: None,
     };
+    // instalacja z repozytorium sama nie dodaje programu do menu
+    if let Some(container) = rec.container.as_deref() {
+        (rec.desktop_files, rec.bins) = crate::pkgfile::export(container, source, id);
+    }
     reg.put(rec);
+    reg.save(&paths.apps_json())
+}
+
+/// Dodaje skróty programowi z kontenera, który ich nie ma (instalacje sprzed tej wersji).
+pub fn add_missing_launchers(source: Source, id: &str) -> Result<(), String> {
+    let paths = RegistryPaths::current().ok_or("brak katalogu domowego")?;
+    let mut reg = Registry::load_raw(&paths.apps_json())?;
+    let Some(rec) = reg.apps.iter_mut().find(|r| {
+        r.package == id
+            && crate::scan::family(r.source) == crate::scan::family(source)
+            && r.desktop_files.is_empty()
+            && r.bins.is_empty()
+    }) else {
+        return Ok(());
+    };
+    let Some(container) = rec.container.as_deref() else {
+        return Ok(());
+    };
+    let found = crate::pkgfile::export(container, rec.source, id);
+    (rec.desktop_files, rec.bins) = found;
     reg.save(&paths.apps_json())
 }
 

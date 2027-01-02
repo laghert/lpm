@@ -250,6 +250,35 @@ if [ -z "$found" ]; then
 fi
 echo "LPM_PKG=$pkg""#;
 
+/// Skróty (menu i terminal) do pakietu już zainstalowanego w kontenerze. Zwraca to, co
+/// wyeksportował; niepowodzenie nie psuje instalacji, program po prostu zostaje bez skrótu.
+pub fn export(container: &str, source: Source, package: &str) -> (Vec<String>, Vec<String>) {
+    let list = match source {
+        Source::Deb => r#"dpkg -L "$pkg""#,
+        Source::Rpm => r#"rpm -ql "$pkg""#,
+        Source::Arch | Source::Aur => r#"pacman -Qlq "$pkg""#,
+        _ => return Default::default(),
+    };
+    let script = format!("pkg=$1{}", EXPORT.replace("LIST", list));
+    let out = Command::new("distrobox")
+        .args(["enter", "--no-tty", container, "--", "sh", "-c", &script, "sh", package])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    out.map(|o| exported(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default()
+}
+
+fn exported(out: &str) -> (Vec<String>, Vec<String>) {
+    let marked = |prefix: &str| {
+        out.lines()
+            .filter_map(|l| l.strip_prefix(prefix))
+            .map(str::to_string)
+            .collect()
+    };
+    (marked("LPM_DESKTOP="), marked("LPM_BIN="))
+}
+
 pub(crate) fn install_script(kind: FileKind) -> String {
     let (head, list) = match kind {
         FileKind::Deb => (
@@ -866,6 +895,13 @@ mod tests {
         assert!(rm[0].argv.contains(&"amethyst-deb".to_string()));
         assert!(rm[0].argv.contains(&"/usr/games/hello".to_string()));
         let _ = std::fs::remove_dir_all(&p.home);
+    }
+
+    #[test]
+    fn reads_what_was_exported() {
+        let (desktop, bins) = exported("szum\nLPM_DESKTOP=/usr/share/applications/a.desktop\nLPM_BIN=/usr/bin/a\n");
+        assert_eq!(desktop, ["/usr/share/applications/a.desktop"]);
+        assert_eq!(bins, ["/usr/bin/a"]);
     }
 
     #[test]

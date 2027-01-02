@@ -112,6 +112,20 @@ pub fn container(source: Source) -> Option<(String, &'static str)> {
     crate::pkgfile::resolve_container(kind, exists)
 }
 
+/// Kontener, w którym ten program naprawdę siedzi (z rejestru); bez wpisu ten dla nowych.
+fn container_of(source: Source, id: &str) -> Option<String> {
+    let (default, _) = container(source)?;
+    let recorded = crate::registry::load_default().ok().and_then(|reg| {
+        reg.apps
+            .into_iter()
+            .find(|r| {
+                r.package == id && crate::scan::family(r.source) == crate::scan::family(source)
+            })
+            .and_then(|r| r.container)
+    });
+    Some(recorded.unwrap_or(default))
+}
+
 fn in_container(name: &str, words: &[&str]) -> Step {
     let mut step = step(&["distrobox", "enter", name, "--"]);
     step.extend(words.iter().map(|w| w.to_string()));
@@ -203,18 +217,15 @@ pub fn remove(env: &Env, source: Source, id: &str) -> Result<Vec<Step>, String> 
         Source::Snap => step(&["sudo", "snap", "remove", id]),
         Source::Arch | Source::Aur if env.arch => step(&["sudo", "pacman", "-Rs", id]),
         Source::Deb => {
-            let name = container(Source::Deb)
-                .map_or_else(|| "lpm-deb".into(), |(n, _)| n);
+            let name = container_of(Source::Deb, id).unwrap_or_else(|| "lpm-deb".into());
             in_container(&name, &["sudo", "apt-get", "remove", id])
         }
         Source::Rpm => {
-            let name = container(Source::Rpm)
-                .map_or_else(|| "lpm-rpm".into(), |(n, _)| n);
+            let name = container_of(Source::Rpm, id).unwrap_or_else(|| "lpm-rpm".into());
             in_container(&name, &["sudo", "dnf", "remove", id])
         }
         Source::Arch | Source::Aur => {
-            let name = container(Source::Arch)
-                .map_or_else(|| "lpm-arch".into(), |(n, _)| n);
+            let name = container_of(Source::Arch, id).unwrap_or_else(|| "lpm-arch".into());
             in_container(&name, &["sudo", "pacman", "-Rs", id])
         }
         Source::AppImage => return Err("AppImage usuwa lpm remove".into()),
@@ -228,18 +239,18 @@ fn files(env: &Env, source: Source, id: &str) -> String {
         Source::Ostree => output("rpm", &["-ql", id]),
         Source::Arch | Source::Aur if env.arch => output("pacman", &["-Qlq", id]),
         Source::Arch | Source::Aur => {
-            let name = container(Source::Arch).map_or_else(|| "lpm-arch".into(), |(n, _)| n);
+            let name = container_of(Source::Arch, id).unwrap_or_else(|| "lpm-arch".into());
             output(
                 "distrobox",
                 &["enter", &name, "--", "pacman", "-Qlq", id],
             )
         }
         Source::Deb => {
-            let name = container(Source::Deb).map_or_else(|| "lpm-deb".into(), |(n, _)| n);
+            let name = container_of(Source::Deb, id).unwrap_or_else(|| "lpm-deb".into());
             output("distrobox", &["enter", &name, "--", "dpkg", "-L", id])
         }
         Source::Rpm => {
-            let name = container(Source::Rpm).map_or_else(|| "lpm-rpm".into(), |(n, _)| n);
+            let name = container_of(Source::Rpm, id).unwrap_or_else(|| "lpm-rpm".into());
             output("distrobox", &["enter", &name, "--", "rpm", "-ql", id])
         }
         _ => None,
@@ -339,9 +350,8 @@ pub fn run(env: &Env, source: Source, id: &str, extra: &[String]) -> Result<(Ste
             };
             let (words, terminal) = found;
             let container_name = match source {
-                Source::Deb => container(Source::Deb).map(|(n, _)| n),
-                Source::Rpm => container(Source::Rpm).map(|(n, _)| n),
-                Source::Arch if !env.arch => container(Source::Arch).map(|(n, _)| n),
+                Source::Deb | Source::Rpm => container_of(source, id),
+                Source::Arch | Source::Aur if !env.arch => container_of(source, id),
                 _ => None,
             };
             match container_name {
@@ -387,8 +397,8 @@ pub fn execute(steps: &[Step], label: &str) -> Result<(), String> {
 /// Co jeszcze zniknie razem z pakietem. Tylko odczyt, na niby.
 pub fn also_removed(env: &Env, source: Source, id: &str, inside: Option<&str>) -> Vec<String> {
     let inside = inside.map(str::to_string).or_else(|| match source {
-        Source::Deb | Source::Rpm => container(source).map(|(n, _)| n),
-        Source::Arch if !env.arch => container(source).map(|(n, _)| n),
+        Source::Deb | Source::Rpm => container_of(source, id),
+        Source::Arch | Source::Aur if !env.arch => container_of(source, id),
         _ => None,
     });
     let query: Vec<&str> = match source {

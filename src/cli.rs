@@ -550,6 +550,8 @@ fn install_one(env: &Env, name: &str, how: &How) -> Result<(), String> {
     }
     let have = installed(env, name, from);
     if let Some(i) = have.first() {
+        // zainstalowany wcześniej bez skrótu: ponowne „install” go dodaje
+        history::add_missing_launchers(i.source, &i.id)?;
         if how.json {
             api::emit(json!({
                 "event": "done",
@@ -654,8 +656,17 @@ fn install_one(env: &Env, name: &str, how: &How) -> Result<(), String> {
         }
     }
     let label = format!("Instaluję {name}");
+    let remember = || {
+        history::add(
+            how.alias.as_deref().unwrap_or(name),
+            variant.source,
+            &variant.id,
+        )
+    };
     if how.json {
         run_json_steps(&steps, &label)?;
+        // program już jest; nieudany zapis nie zmienia wyniku instalacji
+        let _ = remember();
         api::emit(json!({
             "event": "done",
             "ok": true,
@@ -668,14 +679,9 @@ fn install_one(env: &Env, name: &str, how: &How) -> Result<(), String> {
         term::forget_stage(steps.len());
         term::done(&format!("Zainstalowano: {name}"));
         note(&format!("uruchom: lpm run {name}"));
-    }
-    if let Err(e) = history::add(
-        how.alias.as_deref().unwrap_or(name),
-        variant.source,
-        &variant.id,
-    ) && !how.json
-    {
-        note(&format!("nie zapisałem w pamięci: {e}"));
+        if let Err(e) = remember() {
+            note(&format!("nie zapisałem w pamięci: {e}"));
+        }
     }
     Ok(())
 }
