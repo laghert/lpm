@@ -10,6 +10,7 @@ use crate::registry::{self, Registry, RegistryPaths};
 use crate::scan::{self, Installed};
 use crate::search;
 use crate::show;
+use crate::stale;
 use crate::term::{self, note, paint, step};
 use crate::{history, index, system, ubuntu, windows};
 use serde_json::json;
@@ -541,6 +542,12 @@ fn install_one(env: &Env, name: &str, how: &How) -> Result<(), String> {
     if let Some(kind) = FileKind::from_path(name) {
         return install_pkgfile(kind, name, how);
     }
+    // stary wpis nie może blokować ponownej instalacji
+    for old in stale::forget(name, from)? {
+        if !how.json {
+            note(&format!("{} nie było już w kontenerze, czyszczę stary wpis", old.name));
+        }
+    }
     let have = installed(env, name, from);
     if let Some(i) = have.first() {
         if how.json {
@@ -797,8 +804,27 @@ fn run_json_steps(steps: &[Step], label: &str) -> Result<(), String> {
 fn remove_one(env: &Env, name: &str, how: &How) -> Result<(), String> {
     let (from, no_confirm) = (how.from, how.no_confirm);
     let paths = RegistryPaths::current().ok_or("brak katalogu domowego")?;
+    let cleared = stale::forget(name, from)?;
     let reg = registry::load_default().unwrap_or_default();
     let wanted = |source| from.is_none_or(|f| scan::family(f) == scan::family(source));
+    // Nie ma już czego odinstalowywać: samo wyczyszczenie wpisu to udane usunięcie.
+    if let Some(old) = cleared.first()
+        && installed(env, name, from).is_empty()
+        && !reg
+            .apps
+            .iter()
+            .any(|r| (r.id == name || r.legacy_id.as_deref() == Some(name)) && wanted(r.source))
+    {
+        if how.json {
+            api::emit(json!({ "event": "done", "ok": true, "id": old.id, "name": old.name, "kept": false }));
+        } else {
+            term::done(&format!(
+                "{} nie było już w kontenerze, usunięto stary wpis",
+                old.name
+            ));
+        }
+        return Ok(());
+    }
     // Po identyfikatorze z rejestru (zgodność z `amethyst remove ID`) trafienie jest jednoznaczne.
     let by_id = reg
         .apps

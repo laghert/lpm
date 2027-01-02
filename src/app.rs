@@ -6,6 +6,7 @@ use crate::history;
 use crate::install;
 use crate::scan::{self, Installed};
 use crate::search::{self, Backend, Reply};
+use crate::stale;
 use crate::system;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
@@ -666,7 +667,11 @@ impl App {
             };
             return Ok(job);
         };
+        // program zniknął z kontenera poza lpm: nie ma czego uruchamiać, sam wpis znika
+        let stale = action == Action::Remove
+            && !stale::forget(&variant.id, Some(source))?.is_empty();
         let steps = match action {
+            Action::Remove if stale => Vec::new(),
             Action::Remove => backend::remove(&live.env, source, &variant.id)?,
             Action::Install => backend::install(&live.env, &variant)?,
             Action::Update if source == Source::Flatpak => {
@@ -686,6 +691,7 @@ impl App {
         };
         job.commands = steps.iter().map(|s| s.join(" ")).collect();
         job.warning = match (source, action) {
+            _ if stale => Some("Nie było go już w kontenerze: usunięty zostanie tylko stary wpis."),
             (Source::Ostree, Action::Remove) => {
                 Some("Pakiet zniknie z systemu dopiero po restarcie.")
             }

@@ -116,6 +116,10 @@ impl FileKind {
 /// używamy go ponownie, żeby był jeden komplet kontenerów i nie przepadły skróty w menu.
 pub fn resolve_container(kind: FileKind, mut exists: impl FnMut(&str) -> bool) -> Option<(String, &'static str)> {
     let (default_name, image) = kind.default_container()?;
+    // gdy są oba, wygrywa obecny: starszy mógł powstać bez sterowników i z innego obrazu
+    if exists(default_name) {
+        return Some((default_name.to_string(), image));
+    }
     for legacy in kind.legacy_containers() {
         if exists(legacy) {
             return Some(((*legacy).to_string(), image));

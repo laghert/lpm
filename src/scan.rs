@@ -3,7 +3,7 @@
 
 use crate::backend::{Env, output};
 use crate::demo::Source;
-use crate::{appimage, history, system};
+use crate::{appimage, history, registry, stale, system};
 use std::collections::HashSet;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -115,8 +115,17 @@ pub fn scan(env: &Env) -> Vec<Installed> {
             .iter()
             .map(|id| item(Source::AppImage, id, id, "", true)),
     );
-    // to, co lpm sam zainstalował; kontenerów nie skanujemy, więc te wpisy bierzemy z pamięci
+    // to, co lpm sam zainstalował; kontenerów nie skanujemy, więc te wpisy bierzemy z pamięci,
+    // ale pomijamy te, o których już teraz wiadomo, że są nieaktualne (bez budzenia kontenerów)
+    let reg = registry::load_default().unwrap_or_default();
+    let gone = stale::find(&reg.apps, false);
     for entry in history::load().into_iter().rev() {
+        if gone
+            .iter()
+            .any(|g| g.package == entry.id && family(g.source) == family(entry.source))
+        {
+            continue;
+        }
         let same = |i: &Installed| i.id == entry.id && family(i.source) == family(entry.source);
         match found.iter_mut().find(|i| same(i)) {
             Some(i) => {
@@ -138,6 +147,12 @@ pub fn scan(env: &Env) -> Vec<Installed> {
     }
     found.sort_by_key(|i| (i.source, i.name.to_lowercase()));
     found
+}
+
+/// Czy o ten program chodzi, gdy ktoś wpisze `wanted`.
+pub fn answers_to(source: Source, id: &str, name: &str, wanted: &str) -> bool {
+    let wanted = wanted.to_lowercase();
+    item(source, id, name, "", true).aliases().contains(&wanted)
 }
 
 /// Pacman i AUR to ta sama baza pakietów.

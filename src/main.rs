@@ -25,6 +25,7 @@ mod scan;
 mod search;
 mod show;
 mod squash;
+mod stale;
 mod system;
 mod term;
 mod ubuntu;

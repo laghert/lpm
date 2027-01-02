@@ -100,10 +100,10 @@ pub fn warning_message(container: &str, status: &Status) -> Option<String> {
     match status {
         Status::NoHostDriver | Status::Match(_) => None,
         Status::MissingInContainer { host } => Some(format!(
-            "W kontenerze „{container}” nie działa nvidia-smi (host: {host}). Odśwież CDI: sudo systemctl restart crystalos-nvidia-cdi.service."
+            "W kontenerze „{container}” nie działa nvidia-smi (host: {host}). Zatrzymaj go (distrobox stop {container}), przy następnym uruchomieniu weźmie sterownik od nowa."
         )),
         Status::Mismatch { host, container: cv } => Some(format!(
-            "Rozjazd sterownika NVIDIA: host={host}, kontener „{container}”={cv}. Napraw: sudo systemctl restart crystalos-nvidia-cdi.service && distrobox create --yes --replace --nvidia --name {container}"
+            "Rozjazd sterownika NVIDIA: host={host}, kontener „{container}”={cv}. Napraw: distrobox stop {container}, przy następnym uruchomieniu weźmie sterownik od nowa."
         )),
     }
 }

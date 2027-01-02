@@ -128,9 +128,11 @@ pub fn search(query: &str, skip_flatpak: bool) -> Value {
 pub fn list() -> Value {
     let env = Env::detect();
     let reg = registry::load_default().unwrap_or_default();
+    let gone = crate::stale::find(&reg.apps, false);
     let entries: Vec<Value> = reg
         .apps
         .into_iter()
+        .filter(|r| !gone.iter().any(|g| g.id == r.id))
         .filter(|r| backend::still_installed(&env, r.source, &r.package) != Some(false))
         .map(|r| {
             let desktop = r.launcher();

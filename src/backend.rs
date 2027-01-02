@@ -158,15 +158,12 @@ pub fn install(env: &Env, variant: &Variant) -> Result<Vec<Step>, String> {
             let (name, image) = container(source).ok_or("brak kontenera")?;
             let mut steps = Vec::new();
             if !exists(&name) {
-                steps.push(step(&[
-                    "distrobox",
-                    "create",
-                    "--yes",
-                    "--name",
-                    &name,
-                    "--image",
-                    image,
-                ]));
+                let mut create = step(&["distrobox", "create", "--yes", "--no-entry"]);
+                if crate::nvidia::has_nvidia_device() {
+                    create.push("--nvidia".into());
+                }
+                create.extend(step(&["--name", &name, "--image", image]));
+                steps.push(create);
             }
             match source {
                 Source::Deb => {
